@@ -237,6 +237,29 @@ Blob array_insert(const char* path, const Value& val) const;
 Blob patch(const Blob& merge_patch) const;
 ```
 
+### Integer-keyed property bags
+
+Property bags store a MessagePack map whose keys are nonnegative 64-bit
+integers (`0 <= key <= INT64_MAX`), matching the SQLite extension's
+`msgpack_prop_*` functions byte-for-byte. Non-integer keys in a mixed map are
+skipped on read and preserved verbatim on write.
+
+```cpp
+// Construct a property bag (returns empty Blob on negative or duplicate keys)
+static Blob prop_object(const std::vector<std::pair<int64_t, Value>>& entries);
+
+// Read (returns Value::nil() / false on absent, negative, or malformed input)
+Value prop_get(int64_t key) const;
+bool  prop_has(int64_t key) const; // true even when stored value is explicit nil
+
+// Mutate (copy-on-write; returns unchanged copy on negative or duplicate keys)
+Blob prop_set(int64_t key, const Value& val) const;
+Blob prop_set(const std::vector<std::pair<int64_t, Value>>& edits) const;
+Blob prop_remove(int64_t key) const;
+Blob prop_remove(const std::vector<int64_t>& keys) const;
+Blob prop_patch(const Blob& patch) const; // nil in patch deletes; non-nil inserts/overwrites
+```
+
 ### JSON conversion
 
 ```cpp

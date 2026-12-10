@@ -163,6 +163,86 @@ fn iterate_matches() {
 }
 
 #[test]
+fn propbag_matches() {
+    let v = load_vectors();
+    for case in v.get("propbag").as_arr() {
+        let op = case.get("op").as_str();
+        match op {
+            "prop_object" => {
+                let entries: Vec<(i64, msgpack_blob::Value)> = case
+                    .get("entries")
+                    .as_arr()
+                    .iter()
+                    .map(|pair| {
+                        let arr = pair.as_arr();
+                        let k: i64 = arr[0].as_str().parse().unwrap();
+                        (k, build_value(&arr[1]))
+                    })
+                    .collect();
+                let blob = Blob::prop_object(&entries);
+                assert_eq!(blob.hex(), case.get("hex").as_str(), "prop_object");
+            }
+            "prop_get_has" => {
+                let base = Blob::new(&hex_to_bytes(case.get("base_hex").as_str()));
+                let key: i64 = case.get("key").as_str().parse().unwrap();
+                assert_eq!(
+                    base.prop_has(key),
+                    case.get("has").as_bool(),
+                    "prop_has key={}",
+                    key
+                );
+                let val = base.prop_get(key);
+                assert_eq!(
+                    msgpack_blob::type_str(val.get_type()),
+                    case.get("type").as_str(),
+                    "prop_get type key={}",
+                    key
+                );
+                assert_eq!(
+                    Builder::quote(&val).hex(),
+                    case.get("value_hex").as_str(),
+                    "prop_get value key={}",
+                    key
+                );
+            }
+            "prop_set" => {
+                let base = Blob::new(&hex_to_bytes(case.get("base_hex").as_str()));
+                let edits: Vec<(i64, msgpack_blob::Value)> = case
+                    .get("edits")
+                    .as_arr()
+                    .iter()
+                    .map(|pair| {
+                        let arr = pair.as_arr();
+                        let k: i64 = arr[0].as_str().parse().unwrap();
+                        (k, build_value(&arr[1]))
+                    })
+                    .collect();
+                let res = base.prop_set_many(&edits);
+                assert_eq!(res.hex(), case.get("hex").as_str(), "prop_set");
+            }
+            "prop_remove" => {
+                let base = Blob::new(&hex_to_bytes(case.get("base_hex").as_str()));
+                let keys: Vec<i64> = case
+                    .get("keys")
+                    .as_arr()
+                    .iter()
+                    .map(|k| k.as_str().parse().unwrap())
+                    .collect();
+                let res = base.prop_remove_many(&keys);
+                assert_eq!(res.hex(), case.get("hex").as_str(), "prop_remove");
+            }
+            "prop_patch" => {
+                let base = Blob::new(&hex_to_bytes(case.get("base_hex").as_str()));
+                let patch = Blob::new(&hex_to_bytes(case.get("patch_hex").as_str()));
+                let res = base.prop_patch(&patch);
+                assert_eq!(res.hex(), case.get("hex").as_str(), "prop_patch");
+            }
+            other => panic!("unknown propbag op {}", other),
+        }
+    }
+}
+
+#[test]
 fn vector_helpers_roundtrip() {
     assert_eq!(bytes_to_hex(&hex_to_bytes("deadbeef")), "deadbeef");
 }

@@ -263,3 +263,111 @@ func TestNonUTF8Preserved(t *testing.T) {
 		t.Errorf("rebuilt: %s", rebuilt.Hex())
 	}
 }
+
+func TestPropBagEdgeCases(t *testing.T) {
+	// PropSet single-key helper & copy-on-write
+	b := mb.PropObject([]mb.PropEntry{{Key: 1, Value: mb.Str("a")}})
+	b2 := b.PropSet(2, mb.Nil())
+	if b.PropHas(2) || !b2.PropHas(2) || !b2.PropGet(2).IsNil() {
+		t.Error("PropSet explicit nil / copy-on-write failed")
+	}
+
+	// Empty edits / keys return unchanged
+	if !bytes.Equal(b.PropSetMany(nil).Data(), b.Data()) {
+		t.Error("empty PropSetMany should return original")
+	}
+	if !bytes.Equal(b.PropRemove().Data(), b.Data()) {
+		t.Error("empty PropRemove should return original")
+	}
+	// Duplicate keys in PropRemove are deduplicated
+	if b.PropRemove(1, 1).Hex() != "80" {
+		t.Errorf("duplicate PropRemove: %s", b.PropRemove(1, 1).Hex())
+	}
+	// Negative key rejected
+	if !bytes.Equal(b.PropRemove(-1).Data(), b.Data()) {
+		t.Error("negative PropRemove should return original")
+	}
+	if !bytes.Equal(b.PropSet(-1, mb.Int(1)).Data(), b.Data()) {
+		t.Error("negative PropSet should return original")
+	}
+
+	// Duplicate matching key in malformed map rejected by PropGet/PropHas/PropSet
+	dupMap := mb.NewBlob([]byte{0x82, 0x01, 0x0a, 0x01, 0x0b})
+	if dupMap.PropHas(1) || !dupMap.PropGet(1).IsNil() {
+		t.Error("duplicate matching key should fail PropHas/PropGet")
+	}
+	if !bytes.Equal(dupMap.PropSet(2, mb.Int(3)).Data(), dupMap.Data()) {
+		t.Error("duplicate key in target should fail PropSet")
+	}
+
+	// Trailing bytes rejected
+	trailing := mb.NewBlob([]byte{0x81, 0x01, 0x0a, 0x00})
+	if trailing.PropHas(1) || !trailing.PropGet(1).IsNil() {
+		t.Error("trailing bytes should fail PropHas/PropGet")
+	}
+	if !bytes.Equal(trailing.PropSet(1, mb.Int(2)).Data(), trailing.Data()) {
+		t.Error("trailing bytes should fail PropSet")
+	}
+	if !bytes.Equal(b.PropPatch(trailing).Data(), b.Data()) {
+		t.Error("trailing bytes in patch should fail PropPatch")
+	}
+
+	// Negative integer key & uint64 > MaxInt64 in target map rejected
+	negKey := mb.NewBlob([]byte{0x81, 0xff, 0x01})
+	if negKey.PropHas(0) || !bytes.Equal(negKey.PropSet(0, mb.Int(1)).Data(), negKey.Data()) {
+		t.Error("negative fixint key should fail")
+	}
+	bigU64 := mb.NewBlob([]byte{0x81, 0xcf, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01})
+	if bigU64.PropHas(0) || !bytes.Equal(bigU64.PropSet(0, mb.Int(1)).Data(), bigU64.Data()) {
+		t.Error("uint64 > MaxInt64 key should fail")
+	}
+
+	// Non-canonical nonnegative int encodings decode by value
+	nonCanon := mb.NewBlob([]byte{
+		0x84,
+		0xd0, 0x01, 0x0a, // int8(1): 10
+		0xd1, 0x00, 0x02, 0x0b, // int16(2): 11
+		0xd3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x0c, // int64(3): 12
+		0xcf, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x0d, // uint64(4): 13
+	})
+	for k, want := range map[int64]int64{1: 10, 2: 11, 3: 12, 4: 13} {
+		if !nonCanon.PropHas(k) || nonCanon.PropGet(k).AsInt64() != want {
+			t.Errorf("non-canonical key %d: has=%v val=%d", k, nonCanon.PropHas(k), nonCanon.PropGet(k).AsInt64())
+		}
+	}
+
+	// Malformed / truncated blobs must not panic
+	malformed := [][]byte{
+		nil,
+		{0xde},
+		{0xdf, 0xff, 0xff, 0xff, 0xff},
+		{0x81, 0xcc},
+		{0x81, 0xd3, 0x00},
+		{0x81, 0x01},
+		{0x81, 0xa5, 0x61},
+	}
+	for _, raw := range malformed {
+		m := mb.NewBlob(raw)
+		if m.PropHas(0) || !m.PropGet(0).IsNil() {
+			t.Errorf("malformed %x should fail get/has", raw)
+		}
+		if !bytes.Equal(m.PropSet(0, mb.Int(1)).Data(), raw) {
+			t.Errorf("malformed %x should fail set", raw)
+		}
+		if !bytes.Equal(m.PropRemove(0).Data(), raw) {
+			t.Errorf("malformed %x should fail remove", raw)
+		}
+		if !bytes.Equal(b.PropPatch(m).Data(), b.Data()) {
+			t.Errorf("malformed %x patch should fail", raw)
+		}
+	}
+
+	// Patch with non-integer key or duplicate key rejected
+	strPatch := mb.FromJSON(`{"a":1}`)
+	if !bytes.Equal(b.PropPatch(strPatch).Data(), b.Data()) {
+		t.Error("non-integer key in patch should fail")
+	}
+	if !bytes.Equal(b.PropPatch(dupMap).Data(), b.Data()) {
+		t.Error("duplicate key in patch should fail")
+	}
+}

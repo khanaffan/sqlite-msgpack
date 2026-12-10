@@ -9,7 +9,11 @@
 
 #include "msgpack_blob_detail.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <limits>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace msgpack {
@@ -453,6 +457,369 @@ Blob Blob::patch(const Blob& mp) const {
                          data_.data(), static_cast<uint32_t>(data_.size()), 0,
                          mp.data(), static_cast<uint32_t>(mp.size()), 0, 0);
     if (rc != RC_OK) return *this;
+    return Blob(std::move(out.data));
+}
+
+/* ── Integer-keyed property bags ──────────────────────────────────────── */
+
+namespace {
+
+static bool prop_map_header(const uint8_t* a, uint32_t n, uint32_t* pCount, uint32_t* pOff) {
+    if (n == 0) return false;
+    uint8_t b = a[0];
+    if ((b & 0xf0) == MP_FIXMAP_MASK) {
+        *pCount = b & 0x0f;
+        *pOff = 1;
+        return true;
+    }
+    if (b == MP_MAP16 && n >= 3) {
+        *pCount = read16(a + 1);
+        *pOff = 3;
+        return true;
+    }
+    if (b == MP_MAP32 && n >= 5) {
+        *pCount = read32(a + 1);
+        *pOff = 5;
+        return true;
+    }
+    return false;
+}
+
+/*
+** Decode a map key at offset `off` as a property ID.
+** Returns:
+**   1  : valid nonnegative integer key in [0, INT64_MAX] (*pId, *pNext set)
+**   0  : non-integer key (e.g. string); *pNext set to end of key
+**  -1  : negative integer, uint64 > INT64_MAX, or malformed key
+*/
+static int decode_prop_id(const uint8_t* a, uint32_t n, uint32_t off,
+                          int64_t* pId, uint32_t* pNext) {
+    if (off >= n) return -1;
+    uint8_t b = a[off];
+    if (b <= 0x7f) {
+        *pId = static_cast<int64_t>(b);
+        *pNext = off + 1;
+        return 1;
+    }
+    if (b >= 0xe0) return -1; /* negative fixint */
+    if (b == MP_UINT8) {
+        if (off + 2 > n) return -1;
+        *pId = static_cast<int64_t>(a[off + 1]);
+        *pNext = off + 2;
+        return 1;
+    }
+    if (b == MP_UINT16) {
+        if (off + 3 > n) return -1;
+        *pId = static_cast<int64_t>(read16(a + off + 1));
+        *pNext = off + 3;
+        return 1;
+    }
+    if (b == MP_UINT32) {
+        if (off + 5 > n) return -1;
+        *pId = static_cast<int64_t>(read32(a + off + 1));
+        *pNext = off + 5;
+        return 1;
+    }
+    if (b == MP_UINT64) {
+        if (off + 9 > n) return -1;
+        uint64_t u = read64(a + off + 1);
+        if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return -1;
+        *pId = static_cast<int64_t>(u);
+        *pNext = off + 9;
+        return 1;
+    }
+    if (b == MP_INT8) {
+        if (off + 2 > n) return -1;
+        int8_t v = static_cast<int8_t>(a[off + 1]);
+        if (v < 0) return -1;
+        *pId = static_cast<int64_t>(v);
+        *pNext = off + 2;
+        return 1;
+    }
+    if (b == MP_INT16) {
+        if (off + 3 > n) return -1;
+        int16_t v = static_cast<int16_t>(read16(a + off + 1));
+        if (v < 0) return -1;
+        *pId = static_cast<int64_t>(v);
+        *pNext = off + 3;
+        return 1;
+    }
+    if (b == MP_INT32) {
+        if (off + 5 > n) return -1;
+        int32_t v = static_cast<int32_t>(read32(a + off + 1));
+        if (v < 0) return -1;
+        *pId = static_cast<int64_t>(v);
+        *pNext = off + 5;
+        return 1;
+    }
+    if (b == MP_INT64) {
+        if (off + 9 > n) return -1;
+        int64_t v = static_cast<int64_t>(read64(a + off + 1));
+        if (v < 0) return -1;
+        *pId = v;
+        *pNext = off + 9;
+        return 1;
+    }
+    uint32_t next = skip_one(a, n, off);
+    if (!next) return -1;
+    *pNext = next;
+    return 0;
+}
+
+static void encode_prop_id(Buf& buf, int64_t id) {
+    uint64_t u = static_cast<uint64_t>(id);
+    if (u <= 0x7f) {
+        buf.append1(static_cast<uint8_t>(u));
+    } else if (u <= 0xff) {
+        buf.append1(MP_UINT8);
+        buf.append1(static_cast<uint8_t>(u));
+    } else if (u <= 0xffff) {
+        buf.append1(MP_UINT16);
+        write16(buf.reserve(2), static_cast<uint16_t>(u));
+    } else if (u <= 0xffffffffULL) {
+        buf.append1(MP_UINT32);
+        write32(buf.reserve(4), static_cast<uint32_t>(u));
+    } else {
+        buf.append1(MP_UINT64);
+        write64(buf.reserve(8), u);
+    }
+}
+
+struct PropEdit {
+    int64_t id;
+    std::vector<uint8_t> encoded_val;
+    bool is_delete = false;
+    bool used = false;
+};
+
+static bool prop_apply_edits(const uint8_t* a, uint32_t n,
+                             std::vector<PropEdit>& edits,
+                             const std::unordered_map<int64_t, size_t>& index,
+                             Buf& out) {
+    uint32_t count = 0, cur = 0;
+    if (!prop_map_header(a, n, &count, &cur) || count > (n - cur) / 2) return false;
+
+    std::unordered_set<int64_t> seen;
+    seen.reserve(count);
+    Buf tmp;
+    uint32_t kept = 0;
+
+    for (uint32_t j = 0; j < count; j++) {
+        int64_t id = 0;
+        uint32_t valOff = 0;
+        int kr = decode_prop_id(a, n, cur, &id, &valOff);
+        if (kr < 0) return false;
+        uint32_t pairEnd = skip_one(a, n, valOff);
+        if (!pairEnd) return false;
+
+        if (kr == 1) {
+            if (!seen.insert(id).second) return false; /* duplicate key */
+            auto it = index.find(id);
+            if (it != index.end()) {
+                PropEdit& ed = edits[it->second];
+                ed.used = true;
+                if (!ed.is_delete) {
+                    encode_prop_id(tmp, id);
+                    tmp.append(ed.encoded_val.data(), ed.encoded_val.size());
+                    kept++;
+                }
+            } else {
+                tmp.append(a + cur, pairEnd - cur);
+                kept++;
+            }
+        } else {
+            tmp.append(a + cur, pairEnd - cur);
+            kept++;
+        }
+        cur = pairEnd;
+    }
+    if (cur != n) return false; /* trailing bytes */
+
+    for (const auto& ed : edits) {
+        if (ed.used || ed.is_delete) continue;
+        encode_prop_id(tmp, ed.id);
+        tmp.append(ed.encoded_val.data(), ed.encoded_val.size());
+        kept++;
+    }
+
+    if (tmp.size() + 5 > kMaxOutput) return false;
+    encode_map_header(out, kept);
+    out.append(tmp.ptr(), tmp.size());
+    return true;
+}
+
+} /* anonymous namespace */
+
+Blob Blob::prop_object(const std::vector<std::pair<int64_t, Value>>& entries) {
+    if (entries.size() > kMaxOutput) return Blob();
+    std::unordered_set<int64_t> seen;
+    seen.reserve(entries.size());
+    Buf tmp;
+    for (const auto& kv : entries) {
+        if (kv.first < 0) return Blob();
+        if (!seen.insert(kv.first).second) return Blob();
+        encode_prop_id(tmp, kv.first);
+        Builder b;
+        b.value(kv.second);
+        tmp.append(b.buf_data(), b.buf_size());
+        if (tmp.size() + 5 > kMaxOutput) return Blob();
+    }
+    Buf out;
+    encode_map_header(out, static_cast<uint32_t>(entries.size()));
+    out.append(tmp.ptr(), tmp.size());
+    return Blob(std::move(out.data));
+}
+
+Value Blob::prop_get(int64_t key) const {
+    if (key < 0) return Value::nil();
+    const uint8_t* a = data_.data();
+    uint32_t n = static_cast<uint32_t>(data_.size());
+    uint32_t count = 0, cur = 0;
+    if (!prop_map_header(a, n, &count, &cur) || count > (n - cur) / 2) return Value::nil();
+
+    bool found = false;
+    uint32_t foundStart = 0, foundEnd = 0;
+    for (uint32_t j = 0; j < count; j++) {
+        int64_t id = 0;
+        uint32_t valOff = 0;
+        int kr = decode_prop_id(a, n, cur, &id, &valOff);
+        if (kr < 0) return Value::nil();
+        uint32_t pairEnd = skip_one(a, n, valOff);
+        if (!pairEnd) return Value::nil();
+        if (kr == 1 && id == key) {
+            if (found) return Value::nil(); /* duplicate matching key */
+            found = true;
+            foundStart = valOff;
+            foundEnd = pairEnd;
+        }
+        cur = pairEnd;
+    }
+    if (cur != n || !found) return Value::nil();
+    return decode_element(a, n, foundStart, foundEnd);
+}
+
+bool Blob::prop_has(int64_t key) const {
+    if (key < 0) return false;
+    const uint8_t* a = data_.data();
+    uint32_t n = static_cast<uint32_t>(data_.size());
+    uint32_t count = 0, cur = 0;
+    if (!prop_map_header(a, n, &count, &cur) || count > (n - cur) / 2) return false;
+
+    bool found = false;
+    for (uint32_t j = 0; j < count; j++) {
+        int64_t id = 0;
+        uint32_t valOff = 0;
+        int kr = decode_prop_id(a, n, cur, &id, &valOff);
+        if (kr < 0) return false;
+        uint32_t pairEnd = skip_one(a, n, valOff);
+        if (!pairEnd) return false;
+        if (kr == 1 && id == key) {
+            if (found) return false; /* duplicate matching key */
+            found = true;
+        }
+        cur = pairEnd;
+    }
+    return cur == n && found;
+}
+
+Blob Blob::prop_set(int64_t key, const Value& val) const {
+    return prop_set(std::vector<std::pair<int64_t, Value>>{{key, val}});
+}
+
+Blob Blob::prop_set(const std::vector<std::pair<int64_t, Value>>& edits_in) const {
+    if (edits_in.empty()) return *this;
+    std::vector<PropEdit> edits;
+    edits.reserve(edits_in.size());
+    std::unordered_map<int64_t, size_t> index;
+    index.reserve(edits_in.size());
+
+    for (const auto& kv : edits_in) {
+        if (kv.first < 0) return *this;
+        if (index.find(kv.first) != index.end()) return *this;
+        Builder b;
+        b.value(kv.second);
+        PropEdit ed;
+        ed.id = kv.first;
+        ed.encoded_val.assign(b.buf_data(), b.buf_data() + b.buf_size());
+        ed.is_delete = false;
+        index[kv.first] = edits.size();
+        edits.push_back(std::move(ed));
+    }
+
+    Buf out;
+    if (!prop_apply_edits(data_.data(), static_cast<uint32_t>(data_.size()), edits, index, out)) {
+        return *this;
+    }
+    return Blob(std::move(out.data));
+}
+
+Blob Blob::prop_remove(int64_t key) const {
+    return prop_remove(std::vector<int64_t>{key});
+}
+
+Blob Blob::prop_remove(const std::vector<int64_t>& keys) const {
+    if (keys.empty()) return *this;
+    std::vector<PropEdit> edits;
+    edits.reserve(keys.size());
+    std::unordered_map<int64_t, size_t> index;
+    index.reserve(keys.size());
+
+    for (int64_t k : keys) {
+        if (k < 0) return *this;
+        if (index.find(k) == index.end()) {
+            PropEdit ed;
+            ed.id = k;
+            ed.is_delete = true;
+            index[k] = edits.size();
+            edits.push_back(std::move(ed));
+        }
+    }
+
+    Buf out;
+    if (!prop_apply_edits(data_.data(), static_cast<uint32_t>(data_.size()), edits, index, out)) {
+        return *this;
+    }
+    return Blob(std::move(out.data));
+}
+
+Blob Blob::prop_patch(const Blob& patch) const {
+    const uint8_t* p = patch.data();
+    uint32_t pn = static_cast<uint32_t>(patch.size());
+    uint32_t pCount = 0, pCur = 0;
+    if (!prop_map_header(p, pn, &pCount, &pCur) || pCount > (pn - pCur) / 2) return *this;
+
+    std::vector<PropEdit> edits;
+    edits.reserve(pCount);
+    std::unordered_map<int64_t, size_t> index;
+    index.reserve(pCount);
+
+    for (uint32_t j = 0; j < pCount; j++) {
+        int64_t id = 0;
+        uint32_t valOff = 0;
+        int kr = decode_prop_id(p, pn, pCur, &id, &valOff);
+        if (kr != 1) return *this; /* patch keys must be nonnegative integers */
+        uint32_t pairEnd = skip_one(p, pn, valOff);
+        if (!pairEnd) return *this;
+        if (index.find(id) != index.end()) return *this; /* duplicate key in patch */
+
+        PropEdit ed;
+        ed.id = id;
+        if (pairEnd - valOff == 1 && p[valOff] == MP_NIL) {
+            ed.is_delete = true;
+        } else {
+            ed.is_delete = false;
+            ed.encoded_val.assign(p + valOff, p + pairEnd);
+        }
+        index[id] = edits.size();
+        edits.push_back(std::move(ed));
+        pCur = pairEnd;
+    }
+    if (pCur != pn) return *this; /* trailing bytes in patch */
+
+    Buf out;
+    if (!prop_apply_edits(data_.data(), static_cast<uint32_t>(data_.size()), edits, index, out)) {
+        return *this;
+    }
     return Blob(std::move(out.data));
 }
 

@@ -1,4 +1,4 @@
-<img src="docs/repo.png" width="400" alt="Repository overview">
+<img src="docs/repo.png" width="100%" alt="sqlite-msgpack — MessagePack extension for SQLite">
 
 # sqlite-msgpack
 
@@ -53,13 +53,15 @@ C++ reference implementation.
    - [Typed constructors](#typed-constructors)
    - [Timestamp](#timestamp)
    - [Schema validation](#schema-validation)
+   - [Integer-keyed property bags](#integer-keyed-property-bags)
 7. [BLOB auto-embedding](#blob-auto-embedding)
 8. [MessagePack spec compliance](#messagepack-spec-compliance)
 9. [Performance benchmarks](#performance-benchmarks)
 10. [Serialised-size comparison](#serialised-size-comparison)
-11. [C++ Blob API](cpp/README.md)
-12. [Python & JS/TS libraries](#language-libraries)
-13. [Testing](#testing)
+11. [Property-bag benchmarks](#property-bag-benchmarks)
+12. [C++ Blob API](cpp/README.md)
+13. [Python & JS/TS libraries](#language-libraries)
+14. [Testing](#testing)
 
 ---
 
@@ -1167,6 +1169,97 @@ WHERE NOT msgpack_schema_validate(data, '{
 
 ---
 
+### Integer-keyed property bags
+
+An opt-in API for wide, schema-driven business properties stored in a single
+integer-keyed MessagePack map BLOB without growing physical SQLite table
+columns. Existing string-keyed `msgpack_*` functions and wire format are
+unchanged.
+
+- **Keys:** nonnegative signed 64-bit integers (`0 .. 9223372036854775807`),
+  matched numerically across valid MessagePack integer encodings (`posfixint`,
+  `uint8/16/32/64`, nonnegative `int8/16/32/64`). Negative integers and
+  `uint64 > INT64_MAX` are rejected. Duplicate integer keys are rejected on
+  write and validation (`msgpack_prop_valid`, `msgpack_prop_object`,
+  `msgpack_prop_set`, `msgpack_prop_remove`, `msgpack_prop_patch`); O(1)-memory
+  reads (`msgpack_prop_get`, `msgpack_prop_has`, `msgpack_props`) reject
+  duplicates of the requested/mapped property ID(s).
+- **Values:** any SQLite scalar, `NULL` (encoded as MessagePack `nil`), or
+  auto-embedded MessagePack BLOB (nested structs, primitive arrays, struct
+  arrays, `msgpack_bin`, `msgpack_ext`, `msgpack_timestamp`).
+- **Missing vs explicit `nil`:** value accessors return SQL `NULL` for both;
+  use `msgpack_prop_has(mp, id)` or the virtual table's hidden `_present`
+  bitset column to distinguish absent keys from explicit `nil`.
+- **Mixed maps:** non-integer keys in a mixed map are ignored by integer-key
+  reads and preserved verbatim by `msgpack_prop_set`, `msgpack_prop_remove`,
+  and `msgpack_prop_patch`.
+
+#### Scalar functions
+
+| Function | Description |
+|---|---|
+| `msgpack_prop_object([id1, val1, ...])` | Build an integer-keyed MessagePack map. Rejects odd argument counts, non-integer/negative IDs, and duplicate IDs. |
+| `msgpack_prop_valid(mp)` | Returns `1` if `mp` is a valid map with all integer keys in `[0, INT64_MAX]` and no duplicate integer keys; `0` otherwise; `NULL` on `NULL`. |
+| `msgpack_prop_get(mp, id)` | Deterministic single-property lookup (usable in SQLite expression indexes). Returns SQL scalar, nested MessagePack BLOB, or `NULL` if missing/`nil`/`mp` is `NULL`. |
+| `msgpack_prop_has(mp, id)` | Returns `1` if `id` is present (even if its value is `nil`), `0` if absent, `NULL` if `mp` is `NULL`. |
+| `msgpack_prop_set(mp, id1, val1, ...)` | Single-pass batched top-level insert/replace. SQL `NULL` writes MessagePack `nil` (key stays present). Preserves untouched entries verbatim. |
+| `msgpack_prop_remove(mp, id1, ...)` | Single-pass batched top-level key removal. Preserves untouched entries verbatim. |
+| `msgpack_prop_patch(mp, patch_mp)` | Single-pass top-level RFC 7386 merge-patch from a second integer-keyed map BLOB: `nil` values in `patch_mp` delete keys, non-`nil` values insert/replace. A `NULL` `patch_mp` returns a validated copy of `mp`. Avoids `SQLITE_MAX_FUNCTION_ARG` limits on wide updates. |
+
+#### Flat SQL reads: `msgpack_props` virtual table
+
+`msgpack_props` is a schema-defined, `SQLITE_VTAB_INNOCUOUS` virtual table
+that decodes a property-bag BLOB **once per source row** into named, typed SQL
+columns usable directly in `SELECT`, `WHERE`, `ORDER BY`, `GROUP BY`, and
+`CREATE VIEW` (even with `PRAGMA trusted_schema = OFF`):
+
+```sql
+-- 1. Declare a (TEMP or persistent) column mapping: "<col_name> <prop_id> [TYPE]"
+CREATE VIRTUAL TABLE temp.pipe_props USING msgpack_props(
+    code     1 TEXT,
+    diameter 2 REAL,
+    material 3 TEXT,
+    tags     4 BLOB
+);
+
+-- 2. Join against a source table's BLOB column via the hidden _data column
+SELECT p.id, pp.code, pp.diameter, pp.material,
+       msgpack_extract(pp.tags, '$[0]') AS first_tag
+FROM pipes p
+LEFT JOIN temp.pipe_props pp ON pp._data = p.props
+WHERE pp.diameter > 10.0
+ORDER BY pp.code;
+
+-- 3. Optional expression index for selective hot predicates
+CREATE INDEX idx_pipes_code ON pipes(msgpack_prop_get(props, 1));
+```
+
+Virtual-table behavior and hidden columns:
+- `_data BLOB HIDDEN` — required equality join input (`xBestIndex` returns
+  `SQLITE_CONSTRAINT` if absent/unusable, ensuring SQLite always places the
+  source table in the outer loop).
+- `_present BLOB HIDDEN` — compact presence bitset (`ceil(nCols / 8)` bytes;
+  bit `i` in byte `i / 8` is `1` iff column `i` was present in the map,
+  including explicit `nil`).
+- **Cardinality:** `NULL` `_data` emits 0 rows (`LEFT JOIN` preserves the
+  source row with `NULL`s; `INNER JOIN` filters it); a valid empty map `{}`
+  emits 1 row with all `NULL` values and an all-zero `_present` bitset.
+- **Nested updates:** extract the nested struct/array with `msgpack_prop_get`,
+  mutate it with `msgpack_set`/`msgpack_remove`, and write it back with
+  `msgpack_prop_set` or `msgpack_prop_patch`.
+- **Interop & external integration notes:**
+  - Existing `msgpack_each` / `msgpack_tree` still treat non-string map keys
+    as `key = NULL` / `fullkey = '$.?'`.
+  - Property-ID assignment, stability, and schema evolution belong to the
+    consumer (e.g., an ECSQL / schema metadata layer).
+  - Updating any property in a bag rewrites the BLOB column as a whole in
+    SQLite. Property-level SQLite Session changesets or conflict-free merges
+    require an external changeset/merge layer that diffs/merges property IDs.
+  - The new `msgpack_prop_*` and `msgpack_props` APIs are SQL-level; the
+    standalone language libraries already support integer-keyed maps natively.
+
+---
+
 ## BLOB auto-embedding
 
 When a BLOB value is passed to any construction or mutation function, the
@@ -1246,24 +1339,30 @@ SQLite itself is in the [public domain](https://www.sqlite.org/copyright.html).
 
 > Nanoseconds per operation — lower is better.  
 > `json/mp` and `jsonb/mp`: ratio relative to msgpack (>1 means msgpack is faster).  
-> Platform: macOS · SQLite 3.53.1
+> Platform: macOS · SQLite 3.55.0
 
 | Operation                          | msgpack ns/op | json ns/op | jsonb ns/op |  json/mp |  jsonb/mp |
 |----------------------------------- |---------------|------------|-------------|----------|-----------|
-| map build (4 fields)               |         408.3 |     1168.3 |      1408.8 |    2.86x |     3.45x |
-| array build (8 integers)           |         328.9 |      584.9 |       757.7 |    1.78x |     2.30x |
-| nested build (map + array)         |         782.8 |      647.6 |      1218.1 |    0.83x |     1.56x |
-| extract text field ($.name)        |         573.9 |      944.6 |       649.3 |    1.65x |     1.13x |
-| extract numeric field ($.score)    |         577.2 |     1016.6 |       767.3 |    1.76x |     1.33x |
-| type check ($.name)                |         549.6 |      914.2 |         n/a |    1.66x |       n/a |
-| set field ($.extra = 42)           |         818.7 |     1590.7 |       950.1 |    1.94x |     1.16x |
-| remove field ($.active)            |         865.6 |     1218.0 |       719.8 |    1.41x |     0.83x |
-| group_array (1 000 rows)           |       88231.7 |   127026.7 |    142550.0 |    1.44x |     1.62x |
-| group_object (1 000 rows)          |      130031.7 |   184090.0 |    215260.0 |    1.42x |     1.66x |
-| each — iterate 4-field map       |        2986.1 |     1172.6 |      1004.0 |    0.39x |     0.34x |
-| valid check                        |         536.4 |      812.3 |         n/a |    1.51x |       n/a |
-| from_json (parse JSON text → blob) |        1000.6 |        n/a |         n/a |      n/a |       n/a |
-| to_json (serialise blob → JSON text) |        1588.2 |        n/a |         n/a |      n/a |       n/a |
+| map build (4 fields)               |         134.6 |      192.6 |       243.9 |    1.43x |     1.81x |
+| array build (8 integers)           |         101.0 |      158.1 |       194.7 |    1.57x |     1.93x |
+| nested build (map + array)         |         233.9 |      160.3 |       314.2 |    0.69x |     1.34x |
+| extract text field ($.name)        |         122.4 |      222.6 |       128.9 |    1.82x |     1.05x |
+| extract numeric field ($.score)    |         114.7 |      227.3 |       130.3 |    1.98x |     1.14x |
+| multi-extract (4 fields)           |         195.6 |      288.3 |       220.9 |    1.47x |     1.13x |
+| type check ($.name)                |         113.1 |      220.8 |       121.5 |    1.95x |     1.07x |
+| set field ($.extra = 42)           |         195.0 |      333.3 |       168.1 |    1.71x |     0.86x |
+| batch set (4 fields)               |         230.2 |      527.9 |       335.3 |    2.29x |     1.46x |
+| remove field ($.active)            |         186.1 |      272.8 |       137.7 |    1.47x |     0.74x |
+| merge patch (3 ops)                |         233.1 |      439.5 |       204.8 |    1.89x |     0.88x |
+| group_array (1 000 rows)           |       19905.0 |    21895.0 |     27430.0 |    1.10x |     1.38x |
+| group_object (1 000 rows)          |       32480.0 |    33865.0 |     45300.0 |    1.04x |     1.39x |
+| each — iterate 4-field map       |         813.2 |      263.6 |       206.4 |    0.32x |     0.25x |
+| valid check                        |         108.2 |      201.8 |       101.1 |    1.86x |     0.93x |
+| from_json (JSON → binary)        |         244.0 |        n/a |       215.4 |      n/a |     0.88x |
+| to_json (binary → JSON)          |         275.6 |        n/a |       164.9 |      n/a |     0.60x |
+| from_json ~4 KB str (no escapes)   |         525.5 |        n/a |      1141.2 |      n/a |     2.17x |
+| to_json ~4 KB str (no escapes)     |         485.1 |        n/a |       345.0 |      n/a |     0.71x |
+| to_json ~4 KB str (all escapes)    |        7737.5 |        n/a |       470.9 |      n/a |     0.06x |
 
 
 
@@ -1283,7 +1382,7 @@ and SQLite JSONB (binary).  `mp/json %` and `mp/jsonb %` show msgpack
 size as a percentage of the other format — below 100 % means msgpack
 is more compact.
 
-> Platform: macOS · SQLite 3.53.1
+> Platform: macOS · SQLite 3.55.0
 
 | Payload                                |  msgpack (B) |   json (B) |   jsonb (B) |  mp/json % |  mp/jsonb % |
 |--------------------------------------- |--------------|------------|-------------|------------|-------------|
@@ -1318,6 +1417,60 @@ is more compact.
 ![Serialised-size comparison](docs/size_comparison.png)
 
 <!-- SIZE_END -->
+
+---
+
+## Property-bag benchmarks
+
+Measured with `bench_propbag` (Release build, bundled SQLite 3.53.1, 5,000 rows
+per table, exact numeric sum equivalence asserted across all read paths):
+
+```bash
+cmake -S . -B build-bench -DMSGPACK_BUILD_BENCH=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-bench --target bench_propbag
+./build-bench/bench_propbag
+```
+
+<!-- PROPBAG_BENCH_START -->
+> Platform: macOS · SQLite 3.55.0 · 5,000 rows per table (Release build)
+
+### Flat read — projecting all K columns (5,000 rows)
+
+| Workload | `msgpack_props` (vtab) | `msgpack_prop_get` (×K) | `msgpack_extract` (×K) | `jsonb_extract` (×K) | Speedup vs JSONB |
+|---|---:|---:|---:|---:|---:|
+| 10 props dense | 1.64 ms | 3.23 ms | 3.48 ms | 4.02 ms | **2.5×** |
+| 80 props dense | 11.02 ms | 97.07 ms | 89.27 ms | 91.63 ms | **8.3×** |
+| 200 props dense | 26.94 ms | 635.13 ms | 465.49 ms | 379.11 ms | **14.1×** |
+| 80 props sparse (25%) | 7.23 ms | 32.87 ms | 42.13 ms | 50.50 ms | **7.0×** |
+| 200 props sparse (25%) | 17.86 ms | 179.65 ms | 204.99 ms | 211.67 ms | **11.9×** |
+
+### Encoded payload size (avg bytes / row)
+
+| Workload | `msgpack_prop` (int) | `msgpack` (str) | SQLite JSONB | JSON text | Savings vs JSONB |
+|---|---:|---:|---:|---:|---:|
+| 10 props dense | 41.0 B | 171.0 B | 200.8 B | 209.8 B | **79.6%** |
+| 80 props dense | 323.0 B | 1363.0 B | 1594.3 B | 1672.3 B | **79.7%** |
+| 200 props dense | 875.0 B | 3403.0 B | 3982.8 B | 4180.8 B | **78.0%** |
+| 80 props sparse (25%) | 83.0 B | 343.0 B | 400.8 B | 418.8 B | **79.3%** |
+| 200 props sparse (25%) | 221.0 B | 853.0 B | 998.0 B | 1046.0 B | **77.9%** |
+
+![Integer-keyed property-bag and msgpack_props benchmarks](docs/propbag_bench.png)
+
+### Single-property reads, batch updates, and schema setup (5,000 rows, K=80 dense)
+
+| Operation | Time |
+|---|---:|
+| `msgpack_prop_get(mp_int, 40)` full scan | 1.63 ms |
+| `msgpack_extract(mp_str, '$.PropField_040')` full scan | 2.27 ms |
+| `jsonb_extract(jb, '$.PropField_040')` full scan | 2.16 ms |
+| `msgpack_prop_get` expression-index lookup (avg of 1,000) | 0.0002 ms |
+| `msgpack_prop_set` (1 property) | 6.01 ms |
+| `msgpack_prop_set` (10 properties, single pass) | 6.23 ms |
+| `msgpack_prop_patch` (10 properties, pre-encoded BLOB) | 6.50 ms |
+| `msgpack_set` (10 string properties) | 10.38 ms |
+| `jsonb_set` (10 string properties) | 10.13 ms |
+| 500-class `TEMP` `msgpack_props` setup (20 cols each) | 12.22 ms (0.024 ms/class) |
+<!-- PROPBAG_BENCH_END -->
 
 ---
 

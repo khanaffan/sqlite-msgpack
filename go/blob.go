@@ -134,6 +134,74 @@ func (b Blob) Patch(merge Blob) Blob {
 	return b
 }
 
+// ── integer-keyed property bags ───────────────────────────────────────
+
+// PropEntry is a nonnegative integer property ID paired with a Value.
+type PropEntry struct {
+	Key   int64
+	Value Value
+}
+
+// PropObject builds a MessagePack map from nonnegative integer keys.
+// Returns an empty Blob if any key is negative or duplicated.
+func PropObject(entries []PropEntry) Blob {
+	out, ok := propObject(entries)
+	if !ok {
+		return Blob{}
+	}
+	return blobFromVec(out)
+}
+
+// PropGet looks up a nonnegative integer key in a root map.
+// Returns Nil() if absent, invalid, or duplicated.
+func (b Blob) PropGet(key int64) Value {
+	return propGet(b.data, key)
+}
+
+// PropHas reports whether a nonnegative integer key exists in a root map
+// (including entries whose value is explicitly nil).
+func (b Blob) PropHas(key int64) bool {
+	return propHas(b.data, key)
+}
+
+// PropSet inserts or overwrites a single nonnegative integer key (including
+// explicit nil). Returns b unchanged on invalid input.
+func (b Blob) PropSet(key int64, val Value) Blob {
+	return b.PropSetMany([]PropEntry{{Key: key, Value: val}})
+}
+
+// PropSetMany inserts or overwrites multiple nonnegative integer keys in a
+// single pass (including explicit nil). Returns b unchanged on invalid or
+// duplicate keys.
+func (b Blob) PropSetMany(edits []PropEntry) Blob {
+	out, ok := propSetMany(b.data, edits)
+	if !ok {
+		return b
+	}
+	return blobFromVec(out)
+}
+
+// PropRemove deletes one or more nonnegative integer keys from a root map.
+// Returns b unchanged on invalid input.
+func (b Blob) PropRemove(keys ...int64) Blob {
+	out, ok := propRemove(b.data, keys)
+	if !ok {
+		return b
+	}
+	return blobFromVec(out)
+}
+
+// PropPatch applies an integer-keyed merge patch: nil values delete the key,
+// non-nil values insert or overwrite it. Non-integer keys in b are preserved
+// verbatim. Returns b unchanged on invalid input.
+func (b Blob) PropPatch(patch Blob) Blob {
+	out, ok := propPatch(b.data, patch.data)
+	if !ok {
+		return b
+	}
+	return blobFromVec(out)
+}
+
 // ── JSON conversion ───────────────────────────────────────────────────
 
 // ToJSONBytes returns the byte-exact JSON serialisation (may contain non-UTF-8

@@ -1,8 +1,11 @@
 //! Internal: copy-on-write mutation (mirrors `msgpack_blob_mutate.cpp`).
 
-use crate::decode::{path_step, Step};
+use std::collections::{HashMap, HashSet};
+
+use crate::decode::{self as d, path_step, Step};
 use crate::encode as e;
 use crate::format as f;
+use crate::value::Value;
 
 pub const RC_OK: i32 = 0;
 pub const RC_ERROR: i32 = 1;
@@ -485,4 +488,370 @@ fn merge_patch_into(
     e::enc_map_header(out, new_count);
     out.extend_from_slice(&tmp);
     RC_OK
+}
+
+// ── Integer-keyed property bags ─────────────────────────────────────────
+
+fn prop_map_header(a: &[u8], n: usize) -> Option<(usize, usize)> {
+    if n == 0 {
+        return None;
+    }
+    let b = a[0];
+    if (b & 0xf0) == f::MP_FIXMAP_MASK {
+        return Some(((b & 0x0f) as usize, 1));
+    }
+    if b == f::MP_MAP16 && n >= 3 {
+        return Some((f::read16(a, 1) as usize, 3));
+    }
+    if b == f::MP_MAP32 && n >= 5 {
+        return Some((f::read32(a, 1) as usize, 5));
+    }
+    None
+}
+
+enum PropKey {
+    Id(i64, usize),
+    NonInt(usize),
+    Invalid,
+}
+
+/// Decode a map key at `off` as a property ID (`0..=i64::MAX`), non-integer key,
+/// or invalid (negative integer, uint64 > `i64::MAX`, or malformed bytes).
+fn decode_prop_id(a: &[u8], n: usize, off: usize) -> PropKey {
+    if off >= n {
+        return PropKey::Invalid;
+    }
+    let b = a[off];
+    if b <= 0x7f {
+        return PropKey::Id(b as i64, off + 1);
+    }
+    if b >= 0xe0 {
+        return PropKey::Invalid;
+    }
+    match b {
+        f::MP_UINT8 => {
+            if n - off < 2 {
+                return PropKey::Invalid;
+            }
+            PropKey::Id(a[off + 1] as i64, off + 2)
+        }
+        f::MP_UINT16 => {
+            if n - off < 3 {
+                return PropKey::Invalid;
+            }
+            PropKey::Id(f::read16(a, off + 1) as i64, off + 3)
+        }
+        f::MP_UINT32 => {
+            if n - off < 5 {
+                return PropKey::Invalid;
+            }
+            PropKey::Id(f::read32(a, off + 1) as i64, off + 5)
+        }
+        f::MP_UINT64 => {
+            if n - off < 9 {
+                return PropKey::Invalid;
+            }
+            let u = f::read64(a, off + 1);
+            if u > i64::MAX as u64 {
+                return PropKey::Invalid;
+            }
+            PropKey::Id(u as i64, off + 9)
+        }
+        f::MP_INT8 => {
+            if n - off < 2 {
+                return PropKey::Invalid;
+            }
+            let v = a[off + 1] as i8;
+            if v < 0 {
+                return PropKey::Invalid;
+            }
+            PropKey::Id(v as i64, off + 2)
+        }
+        f::MP_INT16 => {
+            if n - off < 3 {
+                return PropKey::Invalid;
+            }
+            let v = f::read16(a, off + 1) as u16 as i16;
+            if v < 0 {
+                return PropKey::Invalid;
+            }
+            PropKey::Id(v as i64, off + 3)
+        }
+        f::MP_INT32 => {
+            if n - off < 5 {
+                return PropKey::Invalid;
+            }
+            let v = f::read32(a, off + 1) as i32;
+            if v < 0 {
+                return PropKey::Invalid;
+            }
+            PropKey::Id(v as i64, off + 5)
+        }
+        f::MP_INT64 => {
+            if n - off < 9 {
+                return PropKey::Invalid;
+            }
+            let v = f::read64(a, off + 1) as i64;
+            if v < 0 {
+                return PropKey::Invalid;
+            }
+            PropKey::Id(v, off + 9)
+        }
+        _ => {
+            let next = f::skip_one(a, n, off);
+            if next == 0 {
+                PropKey::Invalid
+            } else {
+                PropKey::NonInt(next)
+            }
+        }
+    }
+}
+
+struct PropEdit {
+    id: i64,
+    encoded_val: Vec<u8>,
+    is_delete: bool,
+    used: bool,
+}
+
+fn prop_apply_edits(
+    a: &[u8],
+    edits: &mut [PropEdit],
+    index: &HashMap<i64, usize>,
+) -> Option<Vec<u8>> {
+    let n = a.len();
+    let (count, mut cur) = prop_map_header(a, n)?;
+    if count > (n - cur) / 2 {
+        return None;
+    }
+
+    let mut seen = HashSet::with_capacity(count);
+    let mut tmp = Vec::new();
+    let mut kept: u32 = 0;
+
+    for _ in 0..count {
+        match decode_prop_id(a, n, cur) {
+            PropKey::Invalid => return None,
+            PropKey::Id(id, val_off) => {
+                let pair_end = f::skip_one(a, n, val_off);
+                if pair_end == 0 {
+                    return None;
+                }
+                if !seen.insert(id) {
+                    return None;
+                }
+                if let Some(&idx) = index.get(&id) {
+                    let ed = &mut edits[idx];
+                    ed.used = true;
+                    if !ed.is_delete {
+                        e::enc_unsigned(&mut tmp, id as u64);
+                        tmp.extend_from_slice(&ed.encoded_val);
+                        kept += 1;
+                    }
+                } else {
+                    tmp.extend_from_slice(&a[cur..pair_end]);
+                    kept += 1;
+                }
+                cur = pair_end;
+            }
+            PropKey::NonInt(val_off) => {
+                let pair_end = f::skip_one(a, n, val_off);
+                if pair_end == 0 {
+                    return None;
+                }
+                tmp.extend_from_slice(&a[cur..pair_end]);
+                kept += 1;
+                cur = pair_end;
+            }
+        }
+    }
+    if cur != n {
+        return None;
+    }
+
+    for ed in edits.iter() {
+        if ed.used || ed.is_delete {
+            continue;
+        }
+        e::enc_unsigned(&mut tmp, ed.id as u64);
+        tmp.extend_from_slice(&ed.encoded_val);
+        kept += 1;
+    }
+
+    if tmp.len() + 5 > f::MAX_OUTPUT {
+        return None;
+    }
+    let mut out = Vec::with_capacity(tmp.len() + 5);
+    e::enc_map_header(&mut out, kept);
+    out.extend_from_slice(&tmp);
+    Some(out)
+}
+
+fn prop_find(a: &[u8], key: i64) -> Option<(usize, usize)> {
+    if key < 0 {
+        return None;
+    }
+    let n = a.len();
+    let (count, mut cur) = prop_map_header(a, n)?;
+    if count > (n - cur) / 2 {
+        return None;
+    }
+
+    let mut found: Option<(usize, usize)> = None;
+    for _ in 0..count {
+        match decode_prop_id(a, n, cur) {
+            PropKey::Invalid => return None,
+            PropKey::Id(id, val_off) => {
+                let pair_end = f::skip_one(a, n, val_off);
+                if pair_end == 0 {
+                    return None;
+                }
+                if id == key {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((val_off, pair_end));
+                }
+                cur = pair_end;
+            }
+            PropKey::NonInt(val_off) => {
+                let pair_end = f::skip_one(a, n, val_off);
+                if pair_end == 0 {
+                    return None;
+                }
+                cur = pair_end;
+            }
+        }
+    }
+    if cur != n {
+        return None;
+    }
+    found
+}
+
+pub fn prop_object(entries: &[(i64, Value)]) -> Vec<u8> {
+    if entries.len() > f::MAX_OUTPUT {
+        return Vec::new();
+    }
+    let mut seen = HashSet::with_capacity(entries.len());
+    let mut tmp = Vec::new();
+    for (k, v) in entries {
+        if *k < 0 || !seen.insert(*k) {
+            return Vec::new();
+        }
+        e::enc_unsigned(&mut tmp, *k as u64);
+        e::encode_value(&mut tmp, v);
+        if tmp.len() + 5 > f::MAX_OUTPUT {
+            return Vec::new();
+        }
+    }
+    let mut out = Vec::with_capacity(tmp.len() + 5);
+    e::enc_map_header(&mut out, entries.len() as u32);
+    out.extend_from_slice(&tmp);
+    out
+}
+
+pub fn prop_get(a: &[u8], key: i64) -> Value {
+    match prop_find(a, key) {
+        Some((start, end)) => d::decode_element(a, a.len(), start, end),
+        None => Value::nil(),
+    }
+}
+
+pub fn prop_has(a: &[u8], key: i64) -> bool {
+    prop_find(a, key).is_some()
+}
+
+pub fn prop_set_entries<'a, I>(a: &[u8], edits_in: I) -> Option<Vec<u8>>
+where
+    I: IntoIterator<Item = (i64, &'a Value)>,
+{
+    let iter = edits_in.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut edits = Vec::with_capacity(lower);
+    let mut index = HashMap::with_capacity(lower);
+
+    for (key, val) in iter {
+        if key < 0 || index.contains_key(&key) {
+            return None;
+        }
+        let mut encoded_val = Vec::new();
+        e::encode_value(&mut encoded_val, val);
+        index.insert(key, edits.len());
+        edits.push(PropEdit {
+            id: key,
+            encoded_val,
+            is_delete: false,
+            used: false,
+        });
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    prop_apply_edits(a, &mut edits, &index)
+}
+
+pub fn prop_remove_keys(a: &[u8], keys: &[i64]) -> Option<Vec<u8>> {
+    if keys.is_empty() {
+        return None;
+    }
+    let mut edits = Vec::with_capacity(keys.len());
+    let mut index = HashMap::with_capacity(keys.len());
+    for &k in keys {
+        if k < 0 {
+            return None;
+        }
+        if let std::collections::hash_map::Entry::Vacant(ent) = index.entry(k) {
+            ent.insert(edits.len());
+            edits.push(PropEdit {
+                id: k,
+                encoded_val: Vec::new(),
+                is_delete: true,
+                used: false,
+            });
+        }
+    }
+    prop_apply_edits(a, &mut edits, &index)
+}
+
+pub fn prop_patch(a: &[u8], patch: &[u8]) -> Option<Vec<u8>> {
+    let pn = patch.len();
+    let (p_count, mut p_cur) = prop_map_header(patch, pn)?;
+    if p_count > (pn - p_cur) / 2 {
+        return None;
+    }
+
+    let mut edits = Vec::with_capacity(p_count);
+    let mut index = HashMap::with_capacity(p_count);
+
+    for _ in 0..p_count {
+        let (id, val_off) = match decode_prop_id(patch, pn, p_cur) {
+            PropKey::Id(id, val_off) => (id, val_off),
+            PropKey::NonInt(_) | PropKey::Invalid => return None,
+        };
+        let pair_end = f::skip_one(patch, pn, val_off);
+        if pair_end == 0 || index.contains_key(&id) {
+            return None;
+        }
+        let is_delete = pair_end - val_off == 1 && patch[val_off] == f::MP_NIL;
+        let encoded_val = if is_delete {
+            Vec::new()
+        } else {
+            patch[val_off..pair_end].to_vec()
+        };
+        index.insert(id, edits.len());
+        edits.push(PropEdit {
+            id,
+            encoded_val,
+            is_delete,
+            used: false,
+        });
+        p_cur = pair_end;
+    }
+    if p_cur != pn {
+        return None;
+    }
+
+    prop_apply_edits(a, &mut edits, &index)
 }

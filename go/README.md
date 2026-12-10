@@ -65,7 +65,8 @@ func main() {
 | Type | Purpose |
 |---|---|
 | `Value` | A decoded scalar / sub-blob. Constructors are package functions: `mb.Int`, `mb.Uint`, `mb.Real32`, `mb.Str` / `mb.StrBytes`, `mb.Bin`, `mb.Ext`, `mb.Timestamp` / `mb.TimestampNs`, fixed-width `mb.Int8`…`mb.Uint64`. |
-| `Blob` | Owning byte buffer. `FromJSON`, `ToJSON` / `ToJSONBytes`, `ToJSONPretty`, `Extract`, `TypeAt`, `ArrayLength`, `Valid`, and copy-on-write `Set` / `Insert` / `Replace` / `Remove` / `ArrayInsert` / `Patch`. |
+| `Blob` | Owning byte buffer. `FromJSON`, `ToJSON` / `ToJSONBytes`, `ToJSONPretty`, `Extract`, `TypeAt`, `ArrayLength`, `Valid`, copy-on-write `Set` / `Insert` / `Replace` / `Remove` / `ArrayInsert` / `Patch`, and integer-keyed property-bag methods `PropObject` / `PropGet` / `PropHas` / `PropSet` / `PropSetMany` / `PropRemove` / `PropPatch`. |
+| `PropEntry` | Key/value pair (`Key int64`, `Value Value`) for integer-keyed property bags (`PropObject`, `PropSetMany`). |
 | `Builder` | Streaming encoder. Chainable `Nil`/`Boolean`/`Integer`/`Real`/`String`/`Binary`/`Ext`/`Timestamp`/`ArrayHeader`/`MapHeader`/`Value`, plus fixed-width integer methods. `Build()` → `Blob`. |
 | `Iterator` | Cursor over container children (`each` / `tree`). Use the `Next()`/`Current()` cursor or `Rows()`. |
 | `Type`, `IntWidth`, `TypeStr` | Type enum (with `String()`), integer-width hint, and label helper. |

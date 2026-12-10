@@ -212,3 +212,65 @@ fn non_utf8_string_bytes_preserved() {
     let rebuilt = Builder::new().string_bytes(v.as_bytes()).build();
     assert_eq!(rebuilt.hex(), "a4ff80fec0");
 }
+
+#[test]
+fn propbag_single_and_edge_cases() {
+    let bag = Blob::prop_object(&[(0, Value::integer(10)), (2, Value::nil())]);
+    assert!(bag.prop_has(0));
+    assert!(bag.prop_has(2));
+    assert!(bag.prop_get(2).is_nil());
+    assert!(!bag.prop_has(1));
+
+    // Single-key set / remove
+    let bag2 = bag.prop_set(1, &Value::string("hi"));
+    assert_eq!(bag2.prop_get(1).as_string(), "hi");
+    let bag3 = bag2.prop_remove(0);
+    assert!(!bag3.prop_has(0));
+    assert!(bag3.prop_has(1));
+
+    // Duplicate keys in prop_remove_many are deduplicated
+    assert_eq!(bag2.prop_remove_many(&[1, 1]).hex(), bag.hex());
+
+    // Negative / duplicate keys rejected
+    assert!(Blob::prop_object(&[(-1, Value::integer(1))]).is_empty());
+    assert!(Blob::prop_object(&[(1, Value::integer(1)), (1, Value::integer(2))]).is_empty());
+    assert_eq!(bag.prop_set(-1, &Value::integer(1)), bag);
+    assert_eq!(bag.prop_remove(-1), bag);
+
+    // Trailing bytes rejected
+    let trailing = Blob::new(&[0x81, 0x01, 0x0a, 0x00]);
+    assert!(!trailing.prop_has(1));
+    assert!(trailing.prop_get(1).is_nil());
+    assert_eq!(trailing.prop_set(1, &Value::integer(2)), trailing);
+    assert_eq!(trailing.prop_remove(1), trailing);
+    assert_eq!(
+        trailing.prop_patch(&Blob::prop_object(&[(1, Value::integer(2))])),
+        trailing
+    );
+
+    // Duplicate matching key in target rejected by get/has and mutations
+    let dup = Blob::new(&[0x82, 0x01, 0x0a, 0x01, 0x0b]);
+    assert!(!dup.prop_has(1));
+    assert!(dup.prop_get(1).is_nil());
+    assert_eq!(dup.prop_set(2, &Value::integer(3)), dup);
+
+    // uint64 > i64::MAX key rejected
+    let over_i64 = Blob::new(&[0x81, 0xcf, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    assert!(!over_i64.prop_has(0));
+    assert_eq!(over_i64.prop_set(0, &Value::integer(1)), over_i64);
+
+    // Non-integer or duplicate key in patch rejected
+    let str_patch = Blob::from_json(r#"{"a":1}"#);
+    assert_eq!(bag.prop_patch(&str_patch), bag);
+    assert_eq!(bag.prop_patch(&dup), bag);
+
+    // Malformed / truncated bytes do not panic
+    for bad in [&[][..], &[0x81], &[0x81, 0xd2, 0x00], &[0xde, 0x00], &[0x81, 0x01]] {
+        let b = Blob::new(bad);
+        assert!(!b.prop_has(1));
+        assert!(b.prop_get(1).is_nil());
+        assert_eq!(b.prop_set(1, &Value::integer(1)), b);
+        assert_eq!(b.prop_remove(1), b);
+        assert_eq!(b.prop_patch(&Blob::prop_object(&[(1, Value::integer(1))])), b);
+    }
+}

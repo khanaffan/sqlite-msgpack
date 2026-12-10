@@ -53,7 +53,7 @@ for row in Iterator::new(&blob, "$", true) {
 | Type | Purpose |
 |---|---|
 | `Value` | A decoded scalar / sub-blob. Constructors: `Value::integer`, `Value::real32`, `Value::string` / `Value::string_bytes`, `Value::binary`, `Value::ext`, `Value::timestamp` / `Value::timestamp_ns`, fixed-width `Value::int8`…`Value::uint64`. |
-| `Blob` | Owning byte buffer. `from_json`, `to_json` / `to_json_bytes`, `to_json_pretty`, `extract`, `type_at`, `array_length`, `valid`, and copy-on-write `set` / `insert` / `replace` / `remove` / `array_insert` / `patch`. |
+| `Blob` | Owning byte buffer. `from_json`, `to_json` / `to_json_bytes`, `to_json_pretty`, `extract`, `type_at`, `array_length`, `valid`, copy-on-write `set` / `insert` / `replace` / `remove` / `array_insert` / `patch`, and integer-keyed property-bag helpers `prop_object` / `prop_get` / `prop_has` / `prop_set` / `prop_set_many` / `prop_remove` / `prop_remove_many` / `prop_patch`. |
 | `Builder` | Streaming encoder. Chainable `nil`/`boolean`/`integer`/`real`/`string`/`binary`/`ext`/`timestamp`/`array_header`/`map_header`/`value`, plus fixed-width integer methods. `build()` → `Blob`. |
 | `Iterator` | Cursor over container children (`each` / `tree`). Use the `next()`/`current()` cursor, `for row in iter`, or `.rows()`. |
 | `Type`, `IntWidth`, `type_str` | Type enum, integer-width hint, and label helper. |

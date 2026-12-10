@@ -448,6 +448,30 @@ static void fuzz_cross_api(const uint8_t *data, size_t size) {
     do_not_optimise(from);
 }
 
+/* ── Blob: property bags ──────────────────────────────────────────── */
+
+static void fuzz_blob_propbag(const uint8_t *data, size_t size) {
+    Blob b(data, size);
+    int64_t k = size > 0 ? static_cast<int64_t>(data[0]) : 0;
+
+    do_not_optimise(b.prop_has(k));
+    do_not_optimise(b.prop_has(0));
+    do_not_optimise(b.prop_has(-1));
+    Value v = b.prop_get(k);
+    do_not_optimise(v.type());
+    do_not_optimise(b.prop_set(k, Value::integer(42)));
+    do_not_optimise(b.prop_set({{0, Value::nil()}, {k + 1, Value::string("x")}}));
+    do_not_optimise(b.prop_remove(k));
+    do_not_optimise(b.prop_remove({0, k}));
+
+    if (size >= 2) {
+        size_t half = size / 2;
+        Blob target(data, half);
+        Blob patch(data + half, size - half);
+        do_not_optimise(target.prop_patch(patch));
+    }
+}
+
 /* ── Entrypoints ──────────────────────────────────────────────────── */
 
 extern "C" int LLVMFuzzerInitialize(int *argc, char ***argv) {
@@ -489,6 +513,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     /* ── Blob: patch ──────────────────────────────────────────── */
     fuzz_blob_patch(data, size);
+
+    /* ── Blob: property bags ──────────────────────────────────── */
+    fuzz_blob_propbag(data, size);
 
     /* ── Blob: JSON conversion ────────────────────────────────── */
     fuzz_blob_json(data, size);

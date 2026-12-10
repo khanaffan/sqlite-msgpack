@@ -152,5 +152,36 @@ class TestIterate(unittest.TestCase):
                         self.assertEqual(got.index, exp["index"])
 
 
+class TestPropBag(unittest.TestCase):
+    def test_propbag(self):
+        for v in load_vectors()["propbag"]:
+            op = v["op"]
+            with self.subTest(op=op, v=v):
+                if op == "prop_object":
+                    entries = [(int(k), build_value(spec)) for k, spec in v["entries"]]
+                    self.assertEqual(Blob.prop_object(entries).hex(), v["hex"])
+                elif op == "prop_get_has":
+                    base = Blob(bytes.fromhex(v["base_hex"]))
+                    key = int(v["key"])
+                    self.assertEqual(base.prop_has(key), v["has"])
+                    val = base.prop_get(key)
+                    self.assertEqual(val.type().value, v["type"])
+                    self.assertEqual(Builder.quote(val).hex(), v["value_hex"])
+                elif op == "prop_set":
+                    base = Blob(bytes.fromhex(v["base_hex"]))
+                    edits = [(int(k), build_value(spec)) for k, spec in v["edits"]]
+                    self.assertEqual(base.prop_set(edits).hex(), v["hex"])
+                elif op == "prop_remove":
+                    base = Blob(bytes.fromhex(v["base_hex"]))
+                    keys = [int(k) for k in v["keys"]]
+                    self.assertEqual(base.prop_remove(keys).hex(), v["hex"])
+                elif op == "prop_patch":
+                    base = Blob(bytes.fromhex(v["base_hex"]))
+                    patch = Blob(bytes.fromhex(v["patch_hex"]))
+                    self.assertEqual(base.prop_patch(patch).hex(), v["hex"])
+                else:
+                    self.fail(f"unknown propbag op {op}")
+
+
 if __name__ == "__main__":
     unittest.main()

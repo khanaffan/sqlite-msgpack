@@ -163,6 +163,54 @@ impl Blob {
         }
     }
 
+    // ── integer-keyed property bags ───────────────────────────────────
+    /// Build a map with nonnegative integer keys; returns an empty `Blob` on
+    /// negative or duplicate keys.
+    pub fn prop_object(entries: &[(i64, Value)]) -> Blob {
+        Blob::from_vec(m::prop_object(entries))
+    }
+    /// Extract the value for integer `key`, or `Value::nil()` if absent/invalid.
+    pub fn prop_get(&self, key: i64) -> Value {
+        m::prop_get(&self.data, key)
+    }
+    /// Return `true` if integer `key` is present (including explicit `nil`).
+    pub fn prop_has(&self, key: i64) -> bool {
+        m::prop_has(&self.data, key)
+    }
+    /// Insert or overwrite integer `key` (stores explicit `nil`).
+    pub fn prop_set(&self, key: i64, val: &Value) -> Blob {
+        match m::prop_set_entries(&self.data, std::iter::once((key, val))) {
+            Some(out) => Blob::from_vec(out),
+            None => self.clone(),
+        }
+    }
+    /// Insert or overwrite multiple integer keys (stores explicit `nil`).
+    pub fn prop_set_many(&self, edits: &[(i64, Value)]) -> Blob {
+        match m::prop_set_entries(&self.data, edits.iter().map(|(k, v)| (*k, v))) {
+            Some(out) => Blob::from_vec(out),
+            None => self.clone(),
+        }
+    }
+    /// Remove integer `key` if present.
+    pub fn prop_remove(&self, key: i64) -> Blob {
+        self.prop_remove_many(&[key])
+    }
+    /// Remove multiple integer keys if present.
+    pub fn prop_remove_many(&self, keys: &[i64]) -> Blob {
+        match m::prop_remove_keys(&self.data, keys) {
+            Some(out) => Blob::from_vec(out),
+            None => self.clone(),
+        }
+    }
+    /// Apply an integer-keyed patch map (`nil` deletes, non-`nil` sets;
+    /// non-integer keys in `self` are preserved verbatim).
+    pub fn prop_patch(&self, patch: &Blob) -> Blob {
+        match m::prop_patch(&self.data, &patch.data) {
+            Some(out) => Blob::from_vec(out),
+            None => self.clone(),
+        }
+    }
+
     // ── JSON conversion ───────────────────────────────────────────────
     /// Byte-exact JSON serialisation (may contain non-UTF-8 string bytes,
     /// identical to the C++ library output).

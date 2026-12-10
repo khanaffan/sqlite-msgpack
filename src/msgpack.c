@@ -4490,6 +4490,1360 @@ static void msgpackExtFunc(
   mpReturnBuf(ctx, &buf);
 }
 
+/*
+** ============================================================
+** Phase 11: Integer-Keyed Property Bags & msgpack_props Vtab
+** ============================================================
+*/
+
+/* Splitmix64 hash for nonnegative 64-bit property IDs */
+static u64 mpPropIdHash(i64 id){
+  u64 x = (u64)id + 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+/* Parse a top-level map header at offset 0. Returns 1 on success, 0 on error. */
+static int mpPropMapHeader(const u8 *a, u32 n, u32 *pCount, u32 *pDataOff){
+  u8 b;
+  if( n == 0 ) return 0;
+  b = a[0];
+  if( b >= 0x80 && b <= 0x8f ){
+    *pCount = b & 0x0f; *pDataOff = 1; return 1;
+  }
+  if( b == MP_MAP16 && n >= 3 ){
+    *pCount = mpRead16(a+1); *pDataOff = 3; return 1;
+  }
+  if( b == MP_MAP32 && n >= 5 ){
+    *pCount = mpRead32(a+1); *pDataOff = 5; return 1;
+  }
+  return 0;
+}
+
+/*
+** Decode a map key at offset i in (a, n).
+**   Returns  1: valid nonnegative integer key in [0, INT64_MAX] (*pId, *pNext set)
+**   Returns  0: non-integer key (*pNext set via mpSkipOne)
+**   Returns -1: out-of-range integer key (< 0 or > INT64_MAX) or malformed/truncated
+*/
+static int mpDecodePropId(const u8 *a, u32 n, u32 i, i64 *pId, u32 *pNext){
+  u8 b;
+  if( i >= n ) return -1;
+  b = a[i];
+  if( b <= 0x7f ){
+    *pId = (i64)b; *pNext = i + 1; return 1;
+  }
+  if( b >= 0xe0 ){
+    return -1; /* negative fixint: out of [0, INT64_MAX] */
+  }
+  switch( b ){
+    case MP_UINT8:
+      if( i + 2 > n ) return -1;
+      *pId = (i64)a[i+1]; *pNext = i + 2; return 1;
+    case MP_UINT16:
+      if( i + 3 > n ) return -1;
+      *pId = (i64)mpRead16(a+i+1); *pNext = i + 3; return 1;
+    case MP_UINT32:
+      if( i + 5 > n ) return -1;
+      *pId = (i64)mpRead32(a+i+1); *pNext = i + 5; return 1;
+    case MP_UINT64: {
+      u64 v;
+      if( i + 9 > n ) return -1;
+      v = mpRead64(a+i+1);
+      if( v > (u64)9223372036854775807ULL ) return -1;
+      *pId = (i64)v; *pNext = i + 9; return 1;
+    }
+    case MP_INT8: {
+      i64 v;
+      if( i + 2 > n ) return -1;
+      v = (i64)(signed char)a[i+1];
+      if( v < 0 ) return -1;
+      *pId = v; *pNext = i + 2; return 1;
+    }
+    case MP_INT16: {
+      i64 v;
+      if( i + 3 > n ) return -1;
+      v = (i64)(short)(int)mpRead16(a+i+1);
+      if( v < 0 ) return -1;
+      *pId = v; *pNext = i + 3; return 1;
+    }
+    case MP_INT32: {
+      i64 v;
+      if( i + 5 > n ) return -1;
+      v = (i64)(int)mpRead32(a+i+1);
+      if( v < 0 ) return -1;
+      *pId = v; *pNext = i + 5; return 1;
+    }
+    case MP_INT64: {
+      i64 v;
+      if( i + 9 > n ) return -1;
+      v = (i64)mpRead64(a+i+1);
+      if( v < 0 ) return -1;
+      *pId = v; *pNext = i + 9; return 1;
+    }
+    default: {
+      u32 next = mpSkipOne(a, n, i);
+      if( !next ) return -1;
+      *pNext = next;
+      return 0;
+    }
+  }
+}
+
+/* Encode a nonnegative 64-bit property ID in minimal MessagePack integer form. */
+static void mpEncodePropId(MpBuf *p, i64 x){
+  if( x <= 0x7f ){
+    mpBufAppend1(p, (u8)x);
+  } else if( x <= 0xff ){
+    u8 b[2] = { MP_UINT8, (u8)x };
+    mpBufAppend(p, b, 2);
+  } else if( x <= 0xffff ){
+    u8 b[3]; b[0] = MP_UINT16; mpWrite16(b+1, (u16)x);
+    mpBufAppend(p, b, 3);
+  } else if( x <= (i64)0xffffffff ){
+    u8 b[5]; b[0] = MP_UINT32; mpWrite32(b+1, (u32)x);
+    mpBufAppend(p, b, 5);
+  } else {
+    u8 b[9]; b[0] = MP_UINT64; mpWrite64(b+1, (u64)x);
+    mpBufAppend(p, b, 9);
+  }
+}
+
+/* Extract a nonnegative integer property ID from a SQL argument. */
+static int mpPropArgId(sqlite3_value *v, i64 *pId){
+  i64 x;
+  if( sqlite3_value_type(v) != SQLITE_INTEGER ) return 0;
+  x = sqlite3_value_int64(v);
+  if( x < 0 ) return 0;
+  *pId = x;
+  return 1;
+}
+
+/* Lightweight open-addressing hash set for nonnegative i64 property IDs.
+** Uses an inline stack table for small sets to avoid heap allocation. */
+typedef struct MpIntSet {
+  i64 *aKey;
+  u32  nCap;    /* power of two */
+  u32  nUsed;
+  int  bHeap;
+  i64  aStack[64];
+} MpIntSet;
+
+static void mpIntSetInit(MpIntSet *s){
+  u32 i;
+  s->aKey  = s->aStack;
+  s->nCap  = 64;
+  s->nUsed = 0;
+  s->bHeap = 0;
+  for( i = 0; i < 64; i++ ) s->aStack[i] = -1;
+}
+
+static void mpIntSetFree(MpIntSet *s){
+  if( s->bHeap ) sqlite3_free(s->aKey);
+  s->aKey = 0; s->nCap = 0; s->nUsed = 0; s->bHeap = 0;
+}
+
+static int mpIntSetGrow(MpIntSet *s){
+  u32 newCap = s->nCap * 2;
+  i64 *aNew;
+  u32 i, mask;
+  if( newCap < s->nCap || newCap > (1u << 26) ) return SQLITE_NOMEM;
+  aNew = (i64*)sqlite3_malloc((int)(sizeof(i64) * newCap));
+  if( !aNew ) return SQLITE_NOMEM;
+  for( i = 0; i < newCap; i++ ) aNew[i] = -1;
+  mask = newCap - 1;
+  for( i = 0; i < s->nCap; i++ ){
+    i64 k = s->aKey[i];
+    if( k >= 0 ){
+      u32 h = (u32)(mpPropIdHash(k) & mask);
+      while( aNew[h] >= 0 ) h = (h + 1) & mask;
+      aNew[h] = k;
+    }
+  }
+  if( s->bHeap ) sqlite3_free(s->aKey);
+  s->aKey  = aNew;
+  s->nCap  = newCap;
+  s->bHeap = 1;
+  return SQLITE_OK;
+}
+
+/* Insert id into set. Returns 1 if inserted, 0 if duplicate, -1 on OOM. */
+static int mpIntSetInsert(MpIntSet *s, i64 id){
+  u32 mask, h;
+  if( (s->nUsed + 1) * 2 > s->nCap ){
+    if( mpIntSetGrow(s) != SQLITE_OK ) return -1;
+  }
+  mask = s->nCap - 1;
+  h = (u32)(mpPropIdHash(id) & mask);
+  while( s->aKey[h] >= 0 ){
+    if( s->aKey[h] == id ) return 0;
+    h = (h + 1) & mask;
+  }
+  s->aKey[h] = id;
+  s->nUsed++;
+  return 1;
+}
+
+static int mpIntSetContains(const MpIntSet *s, i64 id){
+  u32 mask = s->nCap - 1;
+  u32 h = (u32)(mpPropIdHash(id) & mask);
+  while( s->aKey[h] >= 0 ){
+    if( s->aKey[h] == id ) return 1;
+    h = (h + 1) & mask;
+  }
+  return 0;
+}
+
+/*
+** msgpack_prop_object(id1, val1, id2, val2, ...) -> BLOB
+** Build an integer-keyed property-bag map. Keys must be unique nonnegative
+** 64-bit integers.
+*/
+static void msgpackPropObjectFunc(
+  sqlite3_context *ctx, int argc, sqlite3_value **argv
+){
+  MpBuf buf;
+  MpIntSet seen;
+  int i;
+
+  if( (argc % 2) != 0 ){
+    sqlite3_result_error(ctx,
+      "msgpack_prop_object() requires an even number of arguments", -1);
+    return;
+  }
+  mpIntSetInit(&seen);
+  mpBufInit(&buf, ctx);
+  mpEncodeMapHeader(&buf, (u32)(argc / 2));
+  for( i = 0; i < argc; i += 2 ){
+    i64 id = 0;
+    int ins;
+    if( !mpPropArgId(argv[i], &id) ){
+      mpIntSetFree(&seen); mpBufReset(&buf);
+      sqlite3_result_error(ctx,
+        "msgpack_prop_object() keys must be nonnegative integers", -1);
+      return;
+    }
+    ins = mpIntSetInsert(&seen, id);
+    if( ins < 0 ){
+      mpIntSetFree(&seen); mpBufReset(&buf);
+      sqlite3_result_error_nomem(ctx);
+      return;
+    }
+    if( ins == 0 ){
+      mpIntSetFree(&seen); mpBufReset(&buf);
+      sqlite3_result_error(ctx,
+        "msgpack_prop_object() duplicate property ID", -1);
+      return;
+    }
+    mpEncodePropId(&buf, id);
+    mpEncodeSqlValue(&buf, argv[i+1]);
+    if( buf.bErr ){
+      mpIntSetFree(&seen); mpBufReset(&buf);
+      return;
+    }
+  }
+  mpIntSetFree(&seen);
+  mpReturnBuf(ctx, &buf);
+}
+
+/*
+** msgpack_prop_valid(mp) -> INTEGER (0 or 1, or NULL if mp is NULL)
+** Returns 1 iff mp is a well-formed MessagePack map with no out-of-range
+** integer keys and no duplicate integer keys.
+*/
+static void msgpackPropValidFunc(
+  sqlite3_context *ctx, int argc, sqlite3_value **argv
+){
+  const u8 *a;
+  u32 n, count = 0, cur = 0, j;
+  MpIntSet seen;
+  (void)argc;
+
+  if( sqlite3_value_type(argv[0]) == SQLITE_NULL ){
+    sqlite3_result_null(ctx); return;
+  }
+  if( sqlite3_value_type(argv[0]) != SQLITE_BLOB ){
+    sqlite3_result_int(ctx, 0); return;
+  }
+  a = (const u8*)sqlite3_value_blob(argv[0]);
+  n = (u32)sqlite3_value_bytes(argv[0]);
+  if( !mpPropMapHeader(a, n, &count, &cur) ){
+    sqlite3_result_int(ctx, 0); return;
+  }
+  if( count > (n - cur) / 2 ){
+    sqlite3_result_int(ctx, 0); return;
+  }
+
+  mpIntSetInit(&seen);
+  for( j = 0; j < count; j++ ){
+    i64 id = 0;
+    u32 valOff = 0, valEnd;
+    int kr = mpDecodePropId(a, n, cur, &id, &valOff);
+    if( kr < 0 ){ mpIntSetFree(&seen); sqlite3_result_int(ctx, 0); return; }
+    if( kr == 1 ){
+      int ins = mpIntSetInsert(&seen, id);
+      if( ins < 0 ){
+        mpIntSetFree(&seen);
+        sqlite3_result_error_nomem(ctx);
+        return;
+      }
+      if( ins == 0 ){ mpIntSetFree(&seen); sqlite3_result_int(ctx, 0); return; }
+    }
+    valEnd = mpSkipOne(a, n, valOff);
+    if( !valEnd ){ mpIntSetFree(&seen); sqlite3_result_int(ctx, 0); return; }
+    cur = valEnd;
+  }
+  mpIntSetFree(&seen);
+  sqlite3_result_int(ctx, cur == n ? 1 : 0);
+}
+
+/*
+** Shared lookup for msgpack_prop_get(mp, id) and msgpack_prop_has(mp, id).
+** Scans the map in one pass, checking for out-of-range integer keys, trailing
+** bytes, and duplicates of the requested property ID.
+** Returns:
+**   1  => found (*piStart, *piEnd set)
+**   0  => not found (valid map)
+**  -1  => error (already reported on ctx)
+*/
+static int mpPropFindOne(
+  sqlite3_context *ctx,
+  const u8 *a, u32 n, i64 targetId,
+  u32 *piStart, u32 *piEnd
+){
+  u32 count = 0, cur = 0, j;
+  int found = 0;
+  u32 fStart = 0, fEnd = 0;
+
+  if( !mpPropMapHeader(a, n, &count, &cur) || count > (n - cur) / 2 ){
+    sqlite3_result_error(ctx, "property bag must be a valid MessagePack map", -1);
+    return -1;
+  }
+  for( j = 0; j < count; j++ ){
+    i64 id = 0;
+    u32 valOff = 0, valEnd;
+    int kr = mpDecodePropId(a, n, cur, &id, &valOff);
+    if( kr < 0 ){
+      sqlite3_result_error(ctx, "invalid or out-of-range property ID in map", -1);
+      return -1;
+    }
+    valEnd = mpSkipOne(a, n, valOff);
+    if( !valEnd ){
+      sqlite3_result_error(ctx, "malformed MessagePack value in property bag", -1);
+      return -1;
+    }
+    if( kr == 1 && id == targetId ){
+      if( found ){
+        sqlite3_result_error(ctx, "duplicate property ID in property bag", -1);
+        return -1;
+      }
+      found = 1;
+      fStart = valOff;
+      fEnd = valEnd;
+    }
+    cur = valEnd;
+  }
+  if( cur != n ){
+    sqlite3_result_error(ctx, "trailing bytes in property bag", -1);
+    return -1;
+  }
+  if( found ){
+    *piStart = fStart;
+    *piEnd   = fEnd;
+  }
+  return found;
+}
+
+/* msgpack_prop_get(mp, id) -> SQL value / nested BLOB / NULL */
+static void msgpackPropGetFunc(
+  sqlite3_context *ctx, int argc, sqlite3_value **argv
+){
+  const u8 *a;
+  u32 n, iStart = 0, iEnd = 0;
+  i64 id = 0;
+  int rc;
+  (void)argc;
+
+  if( sqlite3_value_type(argv[0]) == SQLITE_NULL ){
+    sqlite3_result_null(ctx); return;
+  }
+  if( sqlite3_value_type(argv[0]) != SQLITE_BLOB ){
+    sqlite3_result_error(ctx, "msgpack_prop_get() first argument must be a BLOB", -1);
+    return;
+  }
+  if( !mpPropArgId(argv[1], &id) ){
+    sqlite3_result_error(ctx, "msgpack_prop_get() property ID must be a nonnegative integer", -1);
+    return;
+  }
+  a = (const u8*)sqlite3_value_blob(argv[0]);
+  n = (u32)sqlite3_value_bytes(argv[0]);
+  rc = mpPropFindOne(ctx, a, n, id, &iStart, &iEnd);
+  if( rc == 1 ){
+    mpReturnElement(ctx, a, n, iStart, iEnd);
+  } else if( rc == 0 ){
+    sqlite3_result_null(ctx);
+  }
+}
+
+/* msgpack_prop_has(mp, id) -> 0 or 1 (or NULL if mp is NULL) */
+static void msgpackPropHasFunc(
+  sqlite3_context *ctx, int argc, sqlite3_value **argv
+){
+  const u8 *a;
+  u32 n, iStart = 0, iEnd = 0;
+  i64 id = 0;
+  int rc;
+  (void)argc;
+
+  if( sqlite3_value_type(argv[0]) == SQLITE_NULL ){
+    sqlite3_result_null(ctx); return;
+  }
+  if( sqlite3_value_type(argv[0]) != SQLITE_BLOB ){
+    sqlite3_result_error(ctx, "msgpack_prop_has() first argument must be a BLOB", -1);
+    return;
+  }
+  if( !mpPropArgId(argv[1], &id) ){
+    sqlite3_result_error(ctx, "msgpack_prop_has() property ID must be a nonnegative integer", -1);
+    return;
+  }
+  a = (const u8*)sqlite3_value_blob(argv[0]);
+  n = (u32)sqlite3_value_bytes(argv[0]);
+  rc = mpPropFindOne(ctx, a, n, id, &iStart, &iEnd);
+  if( rc >= 0 ) sqlite3_result_int(ctx, rc);
+}
+
+typedef struct MpPropEdit {
+  i64        id;
+  const u8  *val;
+  u32        valOff;
+  u32        nVal;
+  u8         isDelete;  /* 1 => omit key (used by msgpack_prop_patch on nil) */
+  u8         used;
+} MpPropEdit;
+
+static int mpPropEditFind(
+  const int *aH, u32 mask, const MpPropEdit *edits, i64 id
+){
+  u32 h = (u32)(mpPropIdHash(id) & mask);
+  while( aH[h] != -1 ){
+    int idx = aH[h];
+    if( edits[idx].id == id ) return idx;
+    h = (h + 1) & mask;
+  }
+  return -1;
+}
+
+static void mpPropEditInsert(
+  int *aH, u32 mask, const MpPropEdit *edits, int idx
+){
+  u32 h = (u32)(mpPropIdHash(edits[idx].id) & mask);
+  while( aH[h] != -1 ) h = (h + 1) & mask;
+  aH[h] = idx;
+}
+
+/*
+** Shared single-pass rebuild for msgpack_prop_set and msgpack_prop_patch.
+** Validates that (a, n) is a valid property-bag map with no duplicate or
+** out-of-range integer keys, applies all edits in one pass, preserves
+** untouched entries verbatim, and appends new non-delete edits in order.
+*/
+static void mpPropApplyEdits(
+  sqlite3_context *ctx,
+  const u8 *a, u32 n,
+  MpPropEdit *edits, int nEdit,
+  const int *aH, u32 mask
+){
+  u32 count = 0, cur = 0, j, kept = 0;
+  int i;
+  MpIntSet seen;
+  MpBuf tmp, outBuf;
+
+  if( !mpPropMapHeader(a, n, &count, &cur) || count > (n - cur) / 2 ){
+    sqlite3_result_error(ctx, "property bag must be a valid MessagePack map", -1);
+    return;
+  }
+  mpIntSetInit(&seen);
+  mpBufInit(&tmp, ctx);
+  for( j = 0; j < count; j++ ){
+    i64 id = 0;
+    u32 valOff = 0, pairEnd;
+    int kr = mpDecodePropId(a, n, cur, &id, &valOff);
+    if( kr < 0 ){
+      mpIntSetFree(&seen); mpBufReset(&tmp);
+      sqlite3_result_error(ctx, "invalid or out-of-range property ID in map", -1);
+      return;
+    }
+    pairEnd = mpSkipOne(a, n, valOff);
+    if( !pairEnd ){
+      mpIntSetFree(&seen); mpBufReset(&tmp);
+      sqlite3_result_error(ctx, "malformed MessagePack value in property bag", -1);
+      return;
+    }
+    if( kr == 1 ){
+      int ins = mpIntSetInsert(&seen, id);
+      int ei;
+      if( ins < 0 ){
+        mpIntSetFree(&seen); mpBufReset(&tmp);
+        sqlite3_result_error_nomem(ctx);
+        return;
+      }
+      if( ins == 0 ){
+        mpIntSetFree(&seen); mpBufReset(&tmp);
+        sqlite3_result_error(ctx, "duplicate property ID in property bag", -1);
+        return;
+      }
+      ei = nEdit > 0 ? mpPropEditFind(aH, mask, edits, id) : -1;
+      if( ei >= 0 ){
+        edits[ei].used = 1;
+        if( !edits[ei].isDelete ){
+          mpEncodePropId(&tmp, id);
+          mpBufAppend(&tmp, edits[ei].val, edits[ei].nVal);
+          kept++;
+        }
+      } else {
+        mpBufAppend(&tmp, a + cur, pairEnd - cur);
+        kept++;
+      }
+    } else {
+      /* Preserve non-integer keys verbatim */
+      mpBufAppend(&tmp, a + cur, pairEnd - cur);
+      kept++;
+    }
+    if( tmp.bErr ){
+      mpIntSetFree(&seen); mpBufReset(&tmp);
+      return;
+    }
+    cur = pairEnd;
+  }
+  mpIntSetFree(&seen);
+  if( cur != n ){
+    mpBufReset(&tmp);
+    sqlite3_result_error(ctx, "trailing bytes in property bag", -1);
+    return;
+  }
+
+  for( i = 0; i < nEdit; i++ ){
+    if( edits[i].used || edits[i].isDelete ) continue;
+    mpEncodePropId(&tmp, edits[i].id);
+    mpBufAppend(&tmp, edits[i].val, edits[i].nVal);
+    if( tmp.bErr ){ mpBufReset(&tmp); return; }
+    kept++;
+  }
+
+  mpBufInit(&outBuf, ctx);
+  mpEncodeMapHeader(&outBuf, kept);
+  mpBufAppend(&outBuf, tmp.aBuf, tmp.nUsed);
+  mpBufReset(&tmp);
+  mpReturnBuf(ctx, &outBuf);
+}
+
+/*
+** msgpack_prop_set(mp, id1, val1 [, id2, val2 ...]) -> BLOB
+** Single-pass batched top-level insert/replace for integer-keyed property bags.
+*/
+static void msgpackPropSetFunc(
+  sqlite3_context *ctx, int argc, sqlite3_value **argv
+){
+  const u8 *a;
+  u32 n, hsize = 16, hi;
+  int nPairs, k, nEdit = 0;
+  MpPropEdit editsStack[32];
+  int hashStack[64];
+  MpPropEdit *edits;
+  int *aH;
+  int heapEdits = 0, heapHash = 0;
+  MpBuf valStore;
+
+  if( argc < 3 || (argc % 2) == 0 ){
+    sqlite3_result_error(ctx,
+      "msgpack_prop_set() requires mp, id, val [, id, val ...]", -1);
+    return;
+  }
+  if( sqlite3_value_type(argv[0]) == SQLITE_NULL ){
+    sqlite3_result_null(ctx); return;
+  }
+  if( sqlite3_value_type(argv[0]) != SQLITE_BLOB ){
+    sqlite3_result_error(ctx, "msgpack_prop_set() first argument must be a BLOB", -1);
+    return;
+  }
+  a = (const u8*)sqlite3_value_blob(argv[0]);
+  n = (u32)sqlite3_value_bytes(argv[0]);
+
+  nPairs = (argc - 1) / 2;
+  while( hsize < (u32)nPairs * 2 ) hsize <<= 1;
+  if( nPairs <= 32 ){
+    edits = editsStack;
+  } else {
+    edits = (MpPropEdit*)sqlite3_malloc((int)(sizeof(MpPropEdit) * nPairs));
+    heapEdits = 1;
+  }
+  if( hsize <= 64 ){
+    aH = hashStack;
+  } else {
+    aH = (int*)sqlite3_malloc((int)(sizeof(int) * hsize));
+    heapHash = 1;
+  }
+  if( !edits || !aH ){
+    if( heapEdits ) sqlite3_free(edits);
+    if( heapHash ) sqlite3_free(aH);
+    sqlite3_result_error_nomem(ctx);
+    return;
+  }
+  for( hi = 0; hi < hsize; hi++ ) aH[hi] = -1;
+
+  mpBufInit(&valStore, ctx);
+  for( k = 1; k < argc; k += 2 ){
+    i64 id = 0;
+    u32 vstart;
+    if( !mpPropArgId(argv[k], &id) ){
+      mpBufReset(&valStore);
+      if( heapEdits ) sqlite3_free(edits);
+      if( heapHash ) sqlite3_free(aH);
+      sqlite3_result_error(ctx,
+        "msgpack_prop_set() property IDs must be nonnegative integers", -1);
+      return;
+    }
+    if( mpPropEditFind(aH, hsize - 1, edits, id) >= 0 ){
+      mpBufReset(&valStore);
+      if( heapEdits ) sqlite3_free(edits);
+      if( heapHash ) sqlite3_free(aH);
+      sqlite3_result_error(ctx,
+        "msgpack_prop_set() duplicate property ID in arguments", -1);
+      return;
+    }
+    vstart = valStore.nUsed;
+    mpEncodeSqlValue(&valStore, argv[k+1]);
+    if( valStore.bErr ){
+      mpBufReset(&valStore);
+      if( heapEdits ) sqlite3_free(edits);
+      if( heapHash ) sqlite3_free(aH);
+      return;
+    }
+    edits[nEdit].id       = id;
+    edits[nEdit].val      = 0;
+    edits[nEdit].valOff   = vstart;
+    edits[nEdit].nVal     = valStore.nUsed - vstart;
+    edits[nEdit].isDelete = 0;
+    edits[nEdit].used     = 0;
+    mpPropEditInsert(aH, hsize - 1, edits, nEdit);
+    nEdit++;
+  }
+  for( k = 0; k < nEdit; k++ ){
+    edits[k].val = valStore.aBuf + edits[k].valOff;
+  }
+
+  mpPropApplyEdits(ctx, a, n, edits, nEdit, aH, hsize - 1);
+
+  mpBufReset(&valStore);
+  if( heapEdits ) sqlite3_free(edits);
+  if( heapHash ) sqlite3_free(aH);
+}
+
+/*
+** msgpack_prop_remove(mp, id1 [, id2 ...]) -> BLOB
+** Single-pass batched top-level key removal for integer-keyed property bags.
+*/
+static void msgpackPropRemoveFunc(
+  sqlite3_context *ctx, int argc, sqlite3_value **argv
+){
+  const u8 *a;
+  u32 n, count = 0, cur = 0, j, kept = 0;
+  int k;
+  MpIntSet targets, seen;
+  MpBuf tmp, outBuf;
+
+  if( argc < 2 ){
+    sqlite3_result_error(ctx,
+      "msgpack_prop_remove() requires mp, id1 [, id2 ...]", -1);
+    return;
+  }
+  if( sqlite3_value_type(argv[0]) == SQLITE_NULL ){
+    sqlite3_result_null(ctx); return;
+  }
+  if( sqlite3_value_type(argv[0]) != SQLITE_BLOB ){
+    sqlite3_result_error(ctx, "msgpack_prop_remove() first argument must be a BLOB", -1);
+    return;
+  }
+  a = (const u8*)sqlite3_value_blob(argv[0]);
+  n = (u32)sqlite3_value_bytes(argv[0]);
+  if( !mpPropMapHeader(a, n, &count, &cur) || count > (n - cur) / 2 ){
+    sqlite3_result_error(ctx, "property bag must be a valid MessagePack map", -1);
+    return;
+  }
+
+  mpIntSetInit(&targets);
+  for( k = 1; k < argc; k++ ){
+    i64 id = 0;
+    if( !mpPropArgId(argv[k], &id) ){
+      mpIntSetFree(&targets);
+      sqlite3_result_error(ctx,
+        "msgpack_prop_remove() property IDs must be nonnegative integers", -1);
+      return;
+    }
+    if( mpIntSetInsert(&targets, id) < 0 ){
+      mpIntSetFree(&targets);
+      sqlite3_result_error_nomem(ctx);
+      return;
+    }
+  }
+
+  mpIntSetInit(&seen);
+  mpBufInit(&tmp, ctx);
+  for( j = 0; j < count; j++ ){
+    i64 id = 0;
+    u32 valOff = 0, pairEnd;
+    int kr = mpDecodePropId(a, n, cur, &id, &valOff);
+    if( kr < 0 ){
+      mpIntSetFree(&targets); mpIntSetFree(&seen); mpBufReset(&tmp);
+      sqlite3_result_error(ctx, "invalid or out-of-range property ID in map", -1);
+      return;
+    }
+    pairEnd = mpSkipOne(a, n, valOff);
+    if( !pairEnd ){
+      mpIntSetFree(&targets); mpIntSetFree(&seen); mpBufReset(&tmp);
+      sqlite3_result_error(ctx, "malformed MessagePack value in property bag", -1);
+      return;
+    }
+    if( kr == 1 ){
+      int ins = mpIntSetInsert(&seen, id);
+      if( ins < 0 ){
+        mpIntSetFree(&targets); mpIntSetFree(&seen); mpBufReset(&tmp);
+        sqlite3_result_error_nomem(ctx);
+        return;
+      }
+      if( ins == 0 ){
+        mpIntSetFree(&targets); mpIntSetFree(&seen); mpBufReset(&tmp);
+        sqlite3_result_error(ctx, "duplicate property ID in property bag", -1);
+        return;
+      }
+      if( !mpIntSetContains(&targets, id) ){
+        mpBufAppend(&tmp, a + cur, pairEnd - cur);
+        kept++;
+      }
+    } else {
+      mpBufAppend(&tmp, a + cur, pairEnd - cur);
+      kept++;
+    }
+    if( tmp.bErr ){
+      mpIntSetFree(&targets); mpIntSetFree(&seen); mpBufReset(&tmp);
+      return;
+    }
+    cur = pairEnd;
+  }
+  mpIntSetFree(&targets);
+  mpIntSetFree(&seen);
+  if( cur != n ){
+    mpBufReset(&tmp);
+    sqlite3_result_error(ctx, "trailing bytes in property bag", -1);
+    return;
+  }
+
+  mpBufInit(&outBuf, ctx);
+  mpEncodeMapHeader(&outBuf, kept);
+  mpBufAppend(&outBuf, tmp.aBuf, tmp.nUsed);
+  mpBufReset(&tmp);
+  mpReturnBuf(ctx, &outBuf);
+}
+
+/*
+** msgpack_prop_patch(mp, patch_mp) -> BLOB
+** Single-pass top-level merge-patch for integer-keyed property bags.
+** Avoids SQLITE_MAX_FUNCTION_ARG limits for wide updates.
+** Per RFC 7386 semantics, a patch entry whose value is MessagePack nil deletes
+** that property ID from mp; any other value inserts or replaces it.
+*/
+static void msgpackPropPatchFunc(
+  sqlite3_context *ctx, int argc, sqlite3_value **argv
+){
+  const u8 *a, *p;
+  u32 n, np, pCount = 0, pCur = 0, j, hsize = 16, hi;
+  MpPropEdit *edits = 0;
+  int *aH = 0;
+  int nEdit = 0;
+  (void)argc;
+
+  if( sqlite3_value_type(argv[0]) == SQLITE_NULL ){
+    sqlite3_result_null(ctx); return;
+  }
+  if( sqlite3_value_type(argv[0]) != SQLITE_BLOB ){
+    sqlite3_result_error(ctx, "msgpack_prop_patch() first argument must be a BLOB", -1);
+    return;
+  }
+  a = (const u8*)sqlite3_value_blob(argv[0]);
+  n = (u32)sqlite3_value_bytes(argv[0]);
+
+  if( sqlite3_value_type(argv[1]) == SQLITE_NULL ){
+    mpPropApplyEdits(ctx, a, n, 0, 0, 0, 0);
+    return;
+  }
+  if( sqlite3_value_type(argv[1]) != SQLITE_BLOB ){
+    sqlite3_result_error(ctx, "msgpack_prop_patch() patch argument must be a BLOB", -1);
+    return;
+  }
+  p  = (const u8*)sqlite3_value_blob(argv[1]);
+  np = (u32)sqlite3_value_bytes(argv[1]);
+  if( np > MP_MAX_OUTPUT ){
+    sqlite3_result_error(ctx, "msgpack_prop_patch() patch exceeds maximum size", -1);
+    return;
+  }
+  if( !mpPropMapHeader(p, np, &pCount, &pCur) || pCount > (np - pCur) / 2 ){
+    sqlite3_result_error(ctx, "msgpack_prop_patch() patch must be a valid MessagePack map", -1);
+    return;
+  }
+
+  if( pCount == 0 ){
+    if( pCur != np ){
+      sqlite3_result_error(ctx, "msgpack_prop_patch() trailing bytes in patch", -1);
+      return;
+    }
+    mpPropApplyEdits(ctx, a, n, 0, 0, 0, 0);
+    return;
+  }
+
+  while( hsize < pCount * 2 ) hsize <<= 1;
+  edits = (MpPropEdit*)sqlite3_malloc64((sqlite3_uint64)sizeof(MpPropEdit) * pCount);
+  aH    = (int*)sqlite3_malloc64((sqlite3_uint64)sizeof(int) * hsize);
+  if( !edits || !aH ){
+    sqlite3_free(edits); sqlite3_free(aH);
+    sqlite3_result_error_nomem(ctx);
+    return;
+  }
+  for( hi = 0; hi < hsize; hi++ ) aH[hi] = -1;
+
+  for( j = 0; j < pCount; j++ ){
+    i64 id = 0;
+    u32 valOff = 0, valEnd;
+    int kr = mpDecodePropId(p, np, pCur, &id, &valOff);
+    if( kr != 1 ){
+      sqlite3_free(edits); sqlite3_free(aH);
+      sqlite3_result_error(ctx,
+        "msgpack_prop_patch() patch keys must be nonnegative integers", -1);
+      return;
+    }
+    valEnd = mpSkipOne(p, np, valOff);
+    if( !valEnd ){
+      sqlite3_free(edits); sqlite3_free(aH);
+      sqlite3_result_error(ctx, "msgpack_prop_patch() malformed value in patch", -1);
+      return;
+    }
+    if( mpPropEditFind(aH, hsize - 1, edits, id) >= 0 ){
+      sqlite3_free(edits); sqlite3_free(aH);
+      sqlite3_result_error(ctx, "msgpack_prop_patch() duplicate property ID in patch", -1);
+      return;
+    }
+    edits[nEdit].id       = id;
+    edits[nEdit].val      = p + valOff;
+    edits[nEdit].valOff   = valOff;
+    edits[nEdit].nVal     = valEnd - valOff;
+    edits[nEdit].isDelete = (valEnd - valOff == 1 && p[valOff] == MP_NIL) ? 1 : 0;
+    edits[nEdit].used     = 0;
+    mpPropEditInsert(aH, hsize - 1, edits, nEdit);
+    nEdit++;
+    pCur = valEnd;
+  }
+  if( pCur != np ){
+    sqlite3_free(edits); sqlite3_free(aH);
+    sqlite3_result_error(ctx, "msgpack_prop_patch() trailing bytes in patch", -1);
+    return;
+  }
+
+  mpPropApplyEdits(ctx, a, n, edits, nEdit, aH, hsize - 1);
+  sqlite3_free(edits);
+  sqlite3_free(aH);
+}
+
+/*
+** ------------------------------------------------------------
+** msgpack_props: Schema-defined virtual table for flat reads
+** ------------------------------------------------------------
+** Declaration:
+**   CREATE VIRTUAL TABLE [temp.]t USING msgpack_props(
+**     col_a 1 INTEGER,
+**     col_b 2 TEXT,
+**     col_c 3 REAL,
+**     col_d 4 BLOB
+**   );
+** Hidden columns appended automatically:
+**   _present BLOB HIDDEN   (bitset: bit i = 1 iff col i was present in map)
+**   _data    BLOB HIDDEN   (required input property-bag BLOB)
+*/
+
+#define MP_PROPS_DIRECT_MAX 4096
+
+typedef struct MpPropsVtab {
+  sqlite3_vtab base;
+  int          nCols;
+  int          nPresentBytes;
+  i64         *aPropId;       /* [nCols] */
+  int         *aDirect;       /* non-NULL when maxPropId < MP_PROPS_DIRECT_MAX */
+  int          nDirect;
+  i64         *aHashId;       /* open-addressing fallback when aDirect == NULL */
+  int         *aHashCol;
+  u32          hashMask;
+} MpPropsVtab;
+
+typedef struct MpPropsCursor {
+  sqlite3_vtab_cursor base;
+  MpPropsVtab        *pVtab;
+  u8                 *aBlob;
+  u32                 nBlob;
+  u32                 nBlobAlloc;
+  u32                *aStart;       /* [nCols] */
+  u32                *aEnd;         /* [nCols] */
+  u8                 *aPresent;     /* [nCols] */
+  u8                 *aPresentBits; /* [nPresentBytes] */
+  int                 eof;
+} MpPropsCursor;
+
+static int mpPropsIsIdentStart(char c){
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+}
+static int mpPropsIsIdentCont(char c){
+  return mpPropsIsIdentStart(c) || (c >= '0' && c <= '9');
+}
+static int mpPropsCaseEq(const char *a, int nA, const char *b){
+  int i;
+  for( i = 0; i < nA; i++ ){
+    char ca = a[i], cb = b[i];
+    if( !cb ) return 0;
+    if( ca >= 'a' && ca <= 'z' ) ca = (char)(ca - 'a' + 'A');
+    if( cb >= 'a' && cb <= 'z' ) cb = (char)(cb - 'a' + 'A');
+    if( ca != cb ) return 0;
+  }
+  return b[nA] == '\0';
+}
+
+static int mpPropsCaseEqN(const char *a, const char *b, int n){
+  int i;
+  for( i = 0; i < n; i++ ){
+    char ca = a[i], cb = b[i];
+    if( ca >= 'a' && ca <= 'z' ) ca = (char)(ca - 'a' + 'A');
+    if( cb >= 'a' && cb <= 'z' ) cb = (char)(cb - 'a' + 'A');
+    if( ca != cb ) return 0;
+  }
+  return 1;
+}
+
+/* Parse "<ident> <nonneg_int64> [<sql_type>]" */
+static int mpPropsParseColSpec(
+  const char *zSpec,
+  const char **pzName, int *pnName,
+  i64 *pId,
+  const char **pzType
+){
+  const char *p = zSpec;
+  const char *zName, *zTypeStart;
+  int nName, nType;
+  u64 acc = 0;
+  int hasDigit = 0;
+
+  while( *p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ) p++;
+  if( !mpPropsIsIdentStart(*p) ) return 0;
+  zName = p;
+  while( mpPropsIsIdentCont(*p) ) p++;
+  nName = (int)(p - zName);
+  if( mpPropsCaseEq(zName, nName, "_data")
+   || mpPropsCaseEq(zName, nName, "_present") ){
+    return 0; /* reserved hidden column names */
+  }
+
+  if( *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' ) return 0;
+  while( *p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ) p++;
+
+  while( *p >= '0' && *p <= '9' ){
+    u64 d = (u64)(*p - '0');
+    if( acc > ((u64)9223372036854775807ULL - d) / 10ULL ) return 0;
+    acc = acc * 10ULL + d;
+    hasDigit = 1;
+    p++;
+  }
+  if( !hasDigit ) return 0;
+
+  while( *p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ) p++;
+  *pzType = 0;
+  if( *p != '\0' ){
+    zTypeStart = p;
+    while( mpPropsIsIdentCont(*p) ) p++;
+    nType = (int)(p - zTypeStart);
+    while( *p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ) p++;
+    if( *p != '\0' ) return 0;
+    if( mpPropsCaseEq(zTypeStart, nType, "INTEGER")
+     || mpPropsCaseEq(zTypeStart, nType, "INT") )          *pzType = "INTEGER";
+    else if( mpPropsCaseEq(zTypeStart, nType, "REAL") )    *pzType = "REAL";
+    else if( mpPropsCaseEq(zTypeStart, nType, "TEXT") )    *pzType = "TEXT";
+    else if( mpPropsCaseEq(zTypeStart, nType, "BLOB") )    *pzType = "BLOB";
+    else if( mpPropsCaseEq(zTypeStart, nType, "NUMERIC") ) *pzType = "NUMERIC";
+    else if( mpPropsCaseEq(zTypeStart, nType, "ANY") )     *pzType = "";
+    else return 0;
+  }
+
+  *pzName = zName;
+  *pnName = nName;
+  *pId    = (i64)acc;
+  return 1;
+}
+
+static int mpPropsLookupCol(const MpPropsVtab *pVtab, i64 id){
+  if( pVtab->aDirect ){
+    return (id >= 0 && id < (i64)pVtab->nDirect) ? pVtab->aDirect[id] : -1;
+  } else {
+    u32 h = (u32)(mpPropIdHash(id) & pVtab->hashMask);
+    while( pVtab->aHashId[h] >= 0 ){
+      if( pVtab->aHashId[h] == id ) return pVtab->aHashCol[h];
+      h = (h + 1) & pVtab->hashMask;
+    }
+    return -1;
+  }
+}
+
+static int mpPropsDisconnect(sqlite3_vtab *pV){
+  MpPropsVtab *p = (MpPropsVtab*)pV;
+  sqlite3_free(p->aPropId);
+  sqlite3_free(p->aDirect);
+  sqlite3_free(p->aHashId);
+  sqlite3_free(p->aHashCol);
+  sqlite3_free(p);
+  return SQLITE_OK;
+}
+
+static int mpPropsConnect(
+  sqlite3 *db, void *pAux, int argc, const char *const *argv,
+  sqlite3_vtab **ppVtab, char **pzErr
+){
+  int nCols = argc - 3;
+  int i, j, rc;
+  MpPropsVtab *pNew;
+  const char **azNames = 0;
+  int *anNames = 0;
+  i64 maxId = 0;
+  MpBuf ddl;
+  (void)pAux;
+
+  if( nCols <= 0 ){
+    *pzErr = sqlite3_mprintf("msgpack_props requires at least one column definition");
+    return SQLITE_ERROR;
+  }
+  pNew = (MpPropsVtab*)sqlite3_malloc(sizeof(MpPropsVtab));
+  if( !pNew ) return SQLITE_NOMEM;
+  memset(pNew, 0, sizeof(*pNew));
+  pNew->nCols = nCols;
+  pNew->nPresentBytes = (nCols + 7) / 8;
+  pNew->aPropId = (i64*)sqlite3_malloc((int)(sizeof(i64) * nCols));
+  azNames = (const char**)sqlite3_malloc((int)(sizeof(const char*) * nCols));
+  anNames = (int*)sqlite3_malloc((int)(sizeof(int) * nCols));
+  if( !pNew->aPropId || !azNames || !anNames ){
+    sqlite3_free(azNames); sqlite3_free(anNames);
+    mpPropsDisconnect((sqlite3_vtab*)pNew);
+    return SQLITE_NOMEM;
+  }
+
+  mpBufInit(&ddl, 0);
+  mpBufAppend(&ddl, (const u8*)"CREATE TABLE x(", 15);
+  for( i = 0; i < nCols; i++ ){
+    const char *zName = 0, *zType = 0;
+    int nName = 0;
+    i64 propId = 0;
+    if( !mpPropsParseColSpec(argv[3 + i], &zName, &nName, &propId, &zType) ){
+      *pzErr = sqlite3_mprintf("invalid msgpack_props column spec: %s", argv[3 + i]);
+      mpBufReset(&ddl); sqlite3_free(azNames); sqlite3_free(anNames);
+      mpPropsDisconnect((sqlite3_vtab*)pNew);
+      return SQLITE_ERROR;
+    }
+    for( j = 0; j < i; j++ ){
+      if( pNew->aPropId[j] == propId ){
+        *pzErr = sqlite3_mprintf("duplicate property ID %lld in msgpack_props", (long long)propId);
+        mpBufReset(&ddl); sqlite3_free(azNames); sqlite3_free(anNames);
+        mpPropsDisconnect((sqlite3_vtab*)pNew);
+        return SQLITE_ERROR;
+      }
+      if( anNames[j] == nName && mpPropsCaseEqN(azNames[j], zName, nName) ){
+        *pzErr = sqlite3_mprintf("duplicate column name in msgpack_props");
+        mpBufReset(&ddl); sqlite3_free(azNames); sqlite3_free(anNames);
+        mpPropsDisconnect((sqlite3_vtab*)pNew);
+        return SQLITE_ERROR;
+      }
+    }
+    azNames[i] = zName;
+    anNames[i] = nName;
+    pNew->aPropId[i] = propId;
+    if( propId > maxId ) maxId = propId;
+
+    if( i > 0 ) mpBufAppend(&ddl, (const u8*)", ", 2);
+    mpBufAppend1(&ddl, '"');
+    mpBufAppend(&ddl, (const u8*)zName, (u32)nName);
+    mpBufAppend1(&ddl, '"');
+    if( zType && zType[0] ){
+      mpBufAppend1(&ddl, ' ');
+      mpBufAppend(&ddl, (const u8*)zType, (u32)strlen(zType));
+    }
+  }
+  sqlite3_free(azNames);
+  sqlite3_free(anNames);
+
+  mpBufAppend(&ddl, (const u8*)", _present BLOB HIDDEN, _data BLOB HIDDEN)", 42);
+  mpBufAppend1(&ddl, '\0');
+  if( ddl.bErr ){
+    mpBufReset(&ddl);
+    mpPropsDisconnect((sqlite3_vtab*)pNew);
+    return SQLITE_NOMEM;
+  }
+
+  /* Build O(1) propId -> colIdx lookup table */
+  if( maxId < MP_PROPS_DIRECT_MAX ){
+    int nDir = (int)maxId + 1;
+    pNew->aDirect = (int*)sqlite3_malloc((int)(sizeof(int) * nDir));
+    if( !pNew->aDirect ){
+      mpBufReset(&ddl);
+      mpPropsDisconnect((sqlite3_vtab*)pNew);
+      return SQLITE_NOMEM;
+    }
+    for( i = 0; i < nDir; i++ ) pNew->aDirect[i] = -1;
+    for( i = 0; i < nCols; i++ ) pNew->aDirect[pNew->aPropId[i]] = i;
+    pNew->nDirect = nDir;
+  } else {
+    u32 cap = 16, hi;
+    while( cap < (u32)nCols * 2 ) cap <<= 1;
+    pNew->aHashId  = (i64*)sqlite3_malloc((int)(sizeof(i64) * cap));
+    pNew->aHashCol = (int*)sqlite3_malloc((int)(sizeof(int) * cap));
+    if( !pNew->aHashId || !pNew->aHashCol ){
+      mpBufReset(&ddl);
+      mpPropsDisconnect((sqlite3_vtab*)pNew);
+      return SQLITE_NOMEM;
+    }
+    for( hi = 0; hi < cap; hi++ ){ pNew->aHashId[hi] = -1; pNew->aHashCol[hi] = -1; }
+    pNew->hashMask = cap - 1;
+    for( i = 0; i < nCols; i++ ){
+      u32 h = (u32)(mpPropIdHash(pNew->aPropId[i]) & pNew->hashMask);
+      while( pNew->aHashId[h] >= 0 ) h = (h + 1) & pNew->hashMask;
+      pNew->aHashId[h]  = pNew->aPropId[i];
+      pNew->aHashCol[h] = i;
+    }
+  }
+
+  rc = sqlite3_declare_vtab(db, (const char*)ddl.aBuf);
+  mpBufReset(&ddl);
+  if( rc != SQLITE_OK ){
+    mpPropsDisconnect((sqlite3_vtab*)pNew);
+    return rc;
+  }
+  sqlite3_vtab_config(db, SQLITE_VTAB_INNOCUOUS);
+  *ppVtab = (sqlite3_vtab*)pNew;
+  return SQLITE_OK;
+}
+
+static int mpPropsBestIndex(sqlite3_vtab *pV, sqlite3_index_info *pIdx){
+  MpPropsVtab *pVtab = (MpPropsVtab*)pV;
+  int dataCol = pVtab->nCols + 1;
+  int i, dataIdx = -1;
+
+  for( i = 0; i < pIdx->nConstraint; i++ ){
+    struct sqlite3_index_constraint *c = &pIdx->aConstraint[i];
+    if( !c->usable ) continue;
+    if( c->iColumn == dataCol && c->op == SQLITE_INDEX_CONSTRAINT_EQ ){
+      dataIdx = i;
+      break;
+    }
+  }
+  if( dataIdx < 0 ){
+    /* Require a correlated _data = ... constraint so SQLite never picks this
+    ** virtual table as the outer loop of a join. */
+    return SQLITE_CONSTRAINT;
+  }
+  pIdx->aConstraintUsage[dataIdx].argvIndex = 1;
+  pIdx->aConstraintUsage[dataIdx].omit = 1;
+  pIdx->estimatedCost = 1.0;
+  pIdx->estimatedRows = 1;
+  pIdx->idxFlags = SQLITE_INDEX_SCAN_UNIQUE;
+  return SQLITE_OK;
+}
+
+static int mpPropsOpen(sqlite3_vtab *pV, sqlite3_vtab_cursor **ppCursor){
+  MpPropsVtab *pVtab = (MpPropsVtab*)pV;
+  MpPropsCursor *pCur = (MpPropsCursor*)sqlite3_malloc(sizeof(MpPropsCursor));
+  if( !pCur ) return SQLITE_NOMEM;
+  memset(pCur, 0, sizeof(*pCur));
+  pCur->pVtab = pVtab;
+  pCur->eof   = 1;
+  pCur->aStart       = (u32*)sqlite3_malloc((int)(sizeof(u32) * pVtab->nCols));
+  pCur->aEnd         = (u32*)sqlite3_malloc((int)(sizeof(u32) * pVtab->nCols));
+  pCur->aPresent     = (u8*) sqlite3_malloc(pVtab->nCols);
+  pCur->aPresentBits = (u8*) sqlite3_malloc(pVtab->nPresentBytes);
+  if( !pCur->aStart || !pCur->aEnd || !pCur->aPresent || !pCur->aPresentBits ){
+    sqlite3_free(pCur->aStart);
+    sqlite3_free(pCur->aEnd);
+    sqlite3_free(pCur->aPresent);
+    sqlite3_free(pCur->aPresentBits);
+    sqlite3_free(pCur);
+    return SQLITE_NOMEM;
+  }
+  *ppCursor = (sqlite3_vtab_cursor*)pCur;
+  return SQLITE_OK;
+}
+
+static int mpPropsClose(sqlite3_vtab_cursor *pC){
+  MpPropsCursor *p = (MpPropsCursor*)pC;
+  sqlite3_free(p->aBlob);
+  sqlite3_free(p->aStart);
+  sqlite3_free(p->aEnd);
+  sqlite3_free(p->aPresent);
+  sqlite3_free(p->aPresentBits);
+  sqlite3_free(p);
+  return SQLITE_OK;
+}
+
+static int mpPropsFilter(
+  sqlite3_vtab_cursor *pC, int idxNum, const char *idxStr,
+  int argc, sqlite3_value **argv
+){
+  MpPropsCursor *pCur = (MpPropsCursor*)pC;
+  MpPropsVtab   *pVtab = pCur->pVtab;
+  const u8 *aD;
+  u32 nD, count = 0, cur = 0, j;
+  (void)idxNum; (void)idxStr;
+
+  pCur->eof   = 1;
+  pCur->nBlob = 0;
+  if( argc < 1 || sqlite3_value_type(argv[0]) == SQLITE_NULL ){
+    return SQLITE_OK; /* 0 rows for NULL input */
+  }
+  if( sqlite3_value_type(argv[0]) != SQLITE_BLOB ){
+    sqlite3_free(pVtab->base.zErrMsg);
+    pVtab->base.zErrMsg = sqlite3_mprintf("msgpack_props _data must be a BLOB");
+    return SQLITE_ERROR;
+  }
+
+  aD = (const u8*)sqlite3_value_blob(argv[0]);
+  nD = (u32)sqlite3_value_bytes(argv[0]);
+  if( nD > pCur->nBlobAlloc ){
+    u32 newAlloc = pCur->nBlobAlloc ? pCur->nBlobAlloc : 256;
+    u8 *pNew;
+    while( newAlloc < nD ){
+      if( newAlloc > MP_MAX_OUTPUT / 2 ){ newAlloc = nD; break; }
+      newAlloc *= 2;
+    }
+    if( newAlloc > MP_MAX_OUTPUT ){
+      sqlite3_free(pVtab->base.zErrMsg);
+      pVtab->base.zErrMsg = sqlite3_mprintf("msgpack_props input exceeds maximum size");
+      return SQLITE_ERROR;
+    }
+    pNew = (u8*)sqlite3_realloc(pCur->aBlob, (int)newAlloc);
+    if( !pNew ) return SQLITE_NOMEM;
+    pCur->aBlob      = pNew;
+    pCur->nBlobAlloc = newAlloc;
+  }
+  if( nD ) memcpy(pCur->aBlob, aD, nD);
+  pCur->nBlob = nD;
+
+  if( !mpPropMapHeader(pCur->aBlob, nD, &count, &cur) || count > (nD - cur) / 2 ){
+    sqlite3_free(pVtab->base.zErrMsg);
+    pVtab->base.zErrMsg = sqlite3_mprintf("msgpack_props _data must be a valid MessagePack map");
+    return SQLITE_ERROR;
+  }
+
+  memset(pCur->aPresent, 0, (size_t)pVtab->nCols);
+  memset(pCur->aPresentBits, 0, (size_t)pVtab->nPresentBytes);
+
+  for( j = 0; j < count; j++ ){
+    i64 id = 0;
+    u32 valOff = 0, valEnd;
+    int kr = mpDecodePropId(pCur->aBlob, nD, cur, &id, &valOff);
+    if( kr < 0 ){
+      sqlite3_free(pVtab->base.zErrMsg);
+      pVtab->base.zErrMsg = sqlite3_mprintf("invalid or out-of-range property ID in msgpack_props");
+      return SQLITE_ERROR;
+    }
+    valEnd = mpSkipOne(pCur->aBlob, nD, valOff);
+    if( !valEnd ){
+      sqlite3_free(pVtab->base.zErrMsg);
+      pVtab->base.zErrMsg = sqlite3_mprintf("malformed MessagePack value in msgpack_props");
+      return SQLITE_ERROR;
+    }
+    if( kr == 1 ){
+      int colIdx = mpPropsLookupCol(pVtab, id);
+      if( colIdx >= 0 ){
+        if( pCur->aPresent[colIdx] ){
+          sqlite3_free(pVtab->base.zErrMsg);
+          pVtab->base.zErrMsg = sqlite3_mprintf(
+            "duplicate property ID %lld in msgpack_props", (long long)id);
+          return SQLITE_ERROR;
+        }
+        pCur->aPresent[colIdx] = 1;
+        pCur->aPresentBits[colIdx >> 3] |= (u8)(1u << (colIdx & 7));
+        pCur->aStart[colIdx] = valOff;
+        pCur->aEnd[colIdx]   = valEnd;
+      }
+    }
+    cur = valEnd;
+  }
+  if( cur != nD ){
+    sqlite3_free(pVtab->base.zErrMsg);
+    pVtab->base.zErrMsg = sqlite3_mprintf("trailing bytes in msgpack_props input");
+    return SQLITE_ERROR;
+  }
+
+  pCur->eof = 0; /* emit exactly 1 row (including for empty map {}) */
+  return SQLITE_OK;
+}
+
+static int mpPropsNext(sqlite3_vtab_cursor *pC){
+  ((MpPropsCursor*)pC)->eof = 1;
+  return SQLITE_OK;
+}
+
+static int mpPropsEof(sqlite3_vtab_cursor *pC){
+  return ((MpPropsCursor*)pC)->eof;
+}
+
+static int mpPropsRowid(sqlite3_vtab_cursor *pC, sqlite3_int64 *pRowid){
+  (void)pC;
+  *pRowid = 1;
+  return SQLITE_OK;
+}
+
+static int mpPropsColumn(
+  sqlite3_vtab_cursor *pC, sqlite3_context *ctx, int iCol
+){
+  MpPropsCursor *pCur = (MpPropsCursor*)pC;
+  MpPropsVtab   *pVtab = pCur->pVtab;
+  if( pCur->eof ){ sqlite3_result_null(ctx); return SQLITE_OK; }
+  if( iCol < pVtab->nCols ){
+    if( !pCur->aPresent[iCol] ){
+      sqlite3_result_null(ctx);
+    } else {
+      mpReturnElement(ctx, pCur->aBlob, pCur->nBlob,
+                      pCur->aStart[iCol], pCur->aEnd[iCol]);
+    }
+  } else if( iCol == pVtab->nCols ){
+    /* _present bitset */
+    sqlite3_result_blob(ctx, pCur->aPresentBits, pVtab->nPresentBytes,
+                        SQLITE_TRANSIENT);
+  } else if( iCol == pVtab->nCols + 1 ){
+    /* _data */
+    sqlite3_result_blob(ctx, pCur->aBlob, (int)pCur->nBlob, SQLITE_TRANSIENT);
+  } else {
+    sqlite3_result_null(ctx);
+  }
+  return SQLITE_OK;
+}
+
+static sqlite3_module mpPropsModule = {
+  0,                  /* iVersion */
+  mpPropsConnect,     /* xCreate */
+  mpPropsConnect,     /* xConnect */
+  mpPropsBestIndex,   /* xBestIndex */
+  mpPropsDisconnect,  /* xDisconnect */
+  mpPropsDisconnect,  /* xDestroy */
+  mpPropsOpen,        /* xOpen */
+  mpPropsClose,       /* xClose */
+  mpPropsFilter,      /* xFilter */
+  mpPropsNext,        /* xNext */
+  mpPropsEof,         /* xEof */
+  mpPropsColumn,      /* xColumn */
+  mpPropsRowid,       /* xRowid */
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+};
+
 #ifdef _WIN32
 __declspec(dllexport)
 #elif defined(__GNUC__)
@@ -4718,6 +6072,38 @@ int sqlite3_msgpack_init(
   rc = sqlite3_create_function_v2(db, "msgpack_timestamp_ns", 1,
          SQLITE_UTF8|SQLITE_INNOCUOUS|SQLITE_DETERMINISTIC,
          0, msgpackTimestampNsFunc, 0, 0, 0);
+  if( rc ) return rc;
+
+  /* Phase 11: Integer-keyed property bags & schema-defined flat-read vtab */
+  rc = sqlite3_create_function_v2(db, "msgpack_prop_object", -1,
+         SQLITE_UTF8|SQLITE_INNOCUOUS|SQLITE_DETERMINISTIC,
+         0, msgpackPropObjectFunc, 0, 0, 0);
+  if( rc ) return rc;
+  rc = sqlite3_create_function_v2(db, "msgpack_prop_valid", 1,
+         SQLITE_UTF8|SQLITE_INNOCUOUS|SQLITE_DETERMINISTIC,
+         0, msgpackPropValidFunc, 0, 0, 0);
+  if( rc ) return rc;
+  rc = sqlite3_create_function_v2(db, "msgpack_prop_get", 2,
+         SQLITE_UTF8|SQLITE_INNOCUOUS|SQLITE_DETERMINISTIC,
+         0, msgpackPropGetFunc, 0, 0, 0);
+  if( rc ) return rc;
+  rc = sqlite3_create_function_v2(db, "msgpack_prop_has", 2,
+         SQLITE_UTF8|SQLITE_INNOCUOUS|SQLITE_DETERMINISTIC,
+         0, msgpackPropHasFunc, 0, 0, 0);
+  if( rc ) return rc;
+  rc = sqlite3_create_function_v2(db, "msgpack_prop_set", -1,
+         SQLITE_UTF8|SQLITE_INNOCUOUS|SQLITE_DETERMINISTIC,
+         0, msgpackPropSetFunc, 0, 0, 0);
+  if( rc ) return rc;
+  rc = sqlite3_create_function_v2(db, "msgpack_prop_remove", -1,
+         SQLITE_UTF8|SQLITE_INNOCUOUS|SQLITE_DETERMINISTIC,
+         0, msgpackPropRemoveFunc, 0, 0, 0);
+  if( rc ) return rc;
+  rc = sqlite3_create_function_v2(db, "msgpack_prop_patch", 2,
+         SQLITE_UTF8|SQLITE_INNOCUOUS|SQLITE_DETERMINISTIC,
+         0, msgpackPropPatchFunc, 0, 0, 0);
+  if( rc ) return rc;
+  rc = sqlite3_create_module_v2(db, "msgpack_props", &mpPropsModule, 0, 0);
   if( rc ) return rc;
 
   return SQLITE_OK;

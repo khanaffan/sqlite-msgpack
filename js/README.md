@@ -50,6 +50,12 @@ for (const row of new Iterator(blob, "$", true)) {
 
 // 64-bit integers use bigint
 Builder.quote(Value.uint64(18446744073709551615n)).hex(); // 'cfffffffffffffffff'
+
+// Integer-keyed property bags (keys in [0, 2^63 - 1])
+const bag = Blob.propObject([[0, Value.integer(42)], [1, Value.string("Alice")]]);
+bag.propGet(1).asString();                // 'Alice'
+bag.propHas(2);                           // false
+const patched = bag.propSet(2, Value.nil()).propPatch(Blob.propObject([[1, Value.nil()]]));
 ```
 
 ## API overview
@@ -57,7 +63,7 @@ Builder.quote(Value.uint64(18446744073709551615n)).hex(); // 'cfffffffffffffffff
 | Class | Purpose |
 |---|---|
 | `Value` | A decoded scalar / sub-blob. Factories: `Value.integer`, `Value.real32`, `Value.string`, `Value.binary`, `Value.ext`, `Value.timestamp`, fixed-width `Value.int8`…`Value.uint64`. Integer accessors return `bigint`. |
-| `Blob` | Owning byte buffer. `fromJson`, `toJson`, `toJsonPretty`, `extract`, `type`, `arrayLength`, `valid`, and copy-on-write `set` / `insert` / `replace` / `remove` / `arrayInsert` / `patch`. |
+| `Blob` | Owning byte buffer. `fromJson`, `toJson`, `toJsonPretty`, `extract`, `type`, `arrayLength`, `valid`, copy-on-write `set` / `insert` / `replace` / `remove` / `arrayInsert` / `patch`, and integer-keyed property-bag helpers `Blob.propObject` / `propGet` / `propHas` / `propSet` / `propSetMany` / `propRemove` / `propPatch`. |
 | `Builder` | Streaming encoder. Chainable `nil`/`boolean`/`integer`/`real`/`string`/`binary`/`ext`/`timestamp`/`arrayHeader`/`mapHeader`/`value`, plus fixed-width integer methods. `build()` → `Blob`. |
 | `Iterator` | Cursor over container children (`each` / `tree`). Use `for…of` or the C++-style `next()`/`current()` cursor. |
 | `Type`, `IntWidth`, `typeStr` | Type labels, integer-width hint, and label helper. |

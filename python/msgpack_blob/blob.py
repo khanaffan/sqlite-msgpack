@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from typing import Optional, Union
 
 from . import _decode as D
@@ -119,6 +120,59 @@ class Blob:
         rc, out = M.merge_patch(self._data, len(self._data), 0,
                                 merge_patch._data, len(merge_patch._data), 0, 0)
         return Blob(out) if rc == M.RC_OK else self
+
+    # ── integer-keyed property bags ───────────────────────────────────
+    @staticmethod
+    def prop_object(entries) -> "Blob":
+        if isinstance(entries, Mapping):
+            items = entries.items()
+        elif isinstance(entries, (str, bytes, bytearray)):
+            return Blob()
+        elif isinstance(entries, Iterable):
+            items = entries
+        else:
+            return Blob()
+        return Blob(M.prop_object(items))
+
+    def prop_get(self, key: int) -> Value:
+        return M.prop_get(self._data, len(self._data), key)
+
+    def prop_has(self, key: int) -> bool:
+        return M.prop_has(self._data, len(self._data), key)
+
+    def prop_set(self, key_or_edits, val: Optional[Value] = None) -> "Blob":
+        if val is not None:
+            items = ((key_or_edits, val),)
+        elif isinstance(key_or_edits, Mapping):
+            items = key_or_edits.items()
+        elif isinstance(key_or_edits, (str, bytes, bytearray)):
+            return self
+        elif isinstance(key_or_edits, Iterable):
+            items = key_or_edits
+        else:
+            return self
+        out = M.prop_set(self._data, len(self._data), items)
+        return Blob(out) if out is not None else self
+
+    def prop_remove(self, *keys) -> "Blob":
+        if not keys:
+            return self
+        if (
+            len(keys) == 1
+            and isinstance(keys[0], Iterable)
+            and not isinstance(keys[0], (str, bytes, bytearray))
+        ):
+            key_iter = keys[0]
+        else:
+            key_iter = keys
+        out = M.prop_remove(self._data, len(self._data), key_iter)
+        return Blob(out) if out is not None else self
+
+    def prop_patch(self, patch: "Blob") -> "Blob":
+        if not isinstance(patch, Blob):
+            return self
+        out = M.prop_patch(self._data, len(self._data), patch._data, len(patch._data))
+        return Blob(out) if out is not None else self
 
     # ── JSON conversion ───────────────────────────────────────────────
     def to_json(self) -> str:

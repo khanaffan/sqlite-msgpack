@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from . import _format as F
 from . import _encode as E
-from ._decode import path_step
+from ._decode import decode_element, path_step
+from .value import Value
 
 __all__ = [
     "EDIT_SET",
@@ -14,7 +15,15 @@ __all__ = [
     "EDIT_ARRAY_INS",
     "apply_edit",
     "merge_patch",
+    "prop_object",
+    "prop_get",
+    "prop_has",
+    "prop_set",
+    "prop_remove",
+    "prop_patch",
 ]
+
+_INT64_MAX = (1 << 63) - 1
 
 RC_OK = 0
 RC_ERROR = 1
@@ -377,3 +386,298 @@ def _merge_patch(out, a, n, ia, p, np, ip, depth):
     E.enc_map_header(out, new_count)
     out += tmp
     return RC_OK
+
+
+# ── Integer-keyed property bags ───────────────────────────────────────
+def _is_valid_prop_key(k) -> bool:
+    return isinstance(k, int) and not isinstance(k, bool) and 0 <= k <= _INT64_MAX
+
+
+def _prop_map_header(a, n: int):
+    if n == 0:
+        return None
+    b = a[0]
+    if (b & 0xF0) == F.MP_FIXMAP_MASK:
+        count = b & 0x0F
+        off = 1
+    elif b == F.MP_MAP16 and n >= 3:
+        count = F.read16(a, 1)
+        off = 3
+    elif b == F.MP_MAP32 and n >= 5:
+        count = F.read32(a, 1)
+        off = 5
+    else:
+        return None
+    if count > (n - off) // 2:
+        return None
+    return (count, off)
+
+
+def _decode_prop_id(a, n: int, off: int):
+    """Decode a map key at *off* as a property ID.
+
+    Returns ``(kind, id_val, next_off)``:
+      1  : valid nonnegative integer key in [0, INT64_MAX]
+      0  : non-integer key (e.g. string); next_off is end of key
+     -1  : negative integer, uint64 > INT64_MAX, or malformed key
+    """
+    if off >= n:
+        return (-1, 0, 0)
+    b = a[off]
+    if b <= 0x7F:
+        return (1, b, off + 1)
+    if b >= 0xE0:
+        return (-1, 0, 0)
+    if b == F.MP_UINT8:
+        if off + 2 > n:
+            return (-1, 0, 0)
+        return (1, a[off + 1], off + 2)
+    if b == F.MP_UINT16:
+        if off + 3 > n:
+            return (-1, 0, 0)
+        return (1, F.read16(a, off + 1), off + 3)
+    if b == F.MP_UINT32:
+        if off + 5 > n:
+            return (-1, 0, 0)
+        return (1, F.read32(a, off + 1), off + 5)
+    if b == F.MP_UINT64:
+        if off + 9 > n:
+            return (-1, 0, 0)
+        u = F.read64(a, off + 1)
+        if u > _INT64_MAX:
+            return (-1, 0, 0)
+        return (1, u, off + 9)
+    if b == F.MP_INT8:
+        if off + 2 > n:
+            return (-1, 0, 0)
+        v = a[off + 1]
+        if v >= 0x80:
+            return (-1, 0, 0)
+        return (1, v, off + 2)
+    if b == F.MP_INT16:
+        if off + 3 > n:
+            return (-1, 0, 0)
+        v = F.read16(a, off + 1)
+        if v >= 0x8000:
+            return (-1, 0, 0)
+        return (1, v, off + 3)
+    if b == F.MP_INT32:
+        if off + 5 > n:
+            return (-1, 0, 0)
+        v = F.read32(a, off + 1)
+        if v >= 0x80000000:
+            return (-1, 0, 0)
+        return (1, v, off + 5)
+    if b == F.MP_INT64:
+        if off + 9 > n:
+            return (-1, 0, 0)
+        v = F.read64(a, off + 1)
+        if v >= 0x8000000000000000:
+            return (-1, 0, 0)
+        return (1, v, off + 9)
+    nxt = F.skip_one(a, n, off)
+    if not nxt:
+        return (-1, 0, 0)
+    return (0, 0, nxt)
+
+
+def _prop_apply_edits(a, n: int, edits, index):
+    hdr = _prop_map_header(a, n)
+    if hdr is None:
+        return None
+    count, cur = hdr
+
+    seen = set()
+    tmp = bytearray()
+    kept = 0
+
+    for _ in range(count):
+        kr, kid, val_off = _decode_prop_id(a, n, cur)
+        if kr < 0:
+            return None
+        pair_end = F.skip_one(a, n, val_off)
+        if not pair_end:
+            return None
+
+        if kr == 1:
+            if kid in seen:
+                return None  # duplicate key in target
+            seen.add(kid)
+            ed_idx = index.get(kid)
+            if ed_idx is not None:
+                ed = edits[ed_idx]
+                ed[3] = True
+                if not ed[2]:
+                    E.enc_unsigned(tmp, kid)
+                    tmp += ed[1]
+                    kept += 1
+            else:
+                tmp += a[cur:pair_end]
+                kept += 1
+        else:
+            tmp += a[cur:pair_end]
+            kept += 1
+        cur = pair_end
+
+    if cur != n:
+        return None  # trailing bytes
+
+    for ed in edits:
+        if ed[3] or ed[2]:
+            continue
+        E.enc_unsigned(tmp, ed[0])
+        tmp += ed[1]
+        kept += 1
+
+    if len(tmp) + 5 > F.MAX_OUTPUT:
+        return None
+    out = bytearray()
+    E.enc_map_header(out, kept)
+    out += tmp
+    return bytes(out)
+
+
+def prop_object(entries) -> bytes:
+    seen = set()
+    tmp = bytearray()
+    count = 0
+    for item in entries:
+        try:
+            k, v = item
+        except (TypeError, ValueError):
+            return b""
+        if not _is_valid_prop_key(k) or k in seen:
+            return b""
+        if not isinstance(v, Value):
+            return b""
+        seen.add(k)
+        E.enc_unsigned(tmp, k)
+        E.encode_value(tmp, v)
+        count += 1
+        if len(tmp) + 5 > F.MAX_OUTPUT:
+            return b""
+    out = bytearray()
+    E.enc_map_header(out, count)
+    out += tmp
+    return bytes(out)
+
+
+def prop_get(a, n: int, key) -> Value:
+    if not _is_valid_prop_key(key):
+        return Value.nil()
+    hdr = _prop_map_header(a, n)
+    if hdr is None:
+        return Value.nil()
+    count, cur = hdr
+
+    found = False
+    found_start = 0
+    found_end = 0
+    for _ in range(count):
+        kr, kid, val_off = _decode_prop_id(a, n, cur)
+        if kr < 0:
+            return Value.nil()
+        pair_end = F.skip_one(a, n, val_off)
+        if not pair_end:
+            return Value.nil()
+        if kr == 1 and kid == key:
+            if found:
+                return Value.nil()  # duplicate matching key
+            found = True
+            found_start = val_off
+            found_end = pair_end
+        cur = pair_end
+
+    if cur != n or not found:
+        return Value.nil()
+    return decode_element(a, n, found_start, found_end)
+
+
+def prop_has(a, n: int, key) -> bool:
+    if not _is_valid_prop_key(key):
+        return False
+    hdr = _prop_map_header(a, n)
+    if hdr is None:
+        return False
+    count, cur = hdr
+
+    found = False
+    for _ in range(count):
+        kr, kid, val_off = _decode_prop_id(a, n, cur)
+        if kr < 0:
+            return False
+        pair_end = F.skip_one(a, n, val_off)
+        if not pair_end:
+            return False
+        if kr == 1 and kid == key:
+            if found:
+                return False  # duplicate matching key
+            found = True
+        cur = pair_end
+
+    return cur == n and found
+
+
+def prop_set(a, n: int, edits_in):
+    edits = []
+    index = {}
+    for item in edits_in:
+        try:
+            k, v = item
+        except (TypeError, ValueError):
+            return None
+        if not _is_valid_prop_key(k) or k in index:
+            return None
+        if not isinstance(v, Value):
+            return None
+        vbuf = bytearray()
+        E.encode_value(vbuf, v)
+        index[k] = len(edits)
+        edits.append([k, bytes(vbuf), False, False])
+    if not edits:
+        return None
+    return _prop_apply_edits(a, n, edits, index)
+
+
+def prop_remove(a, n: int, keys):
+    edits = []
+    index = {}
+    for k in keys:
+        if not _is_valid_prop_key(k):
+            return None
+        if k not in index:
+            index[k] = len(edits)
+            edits.append([k, b"", True, False])
+    if not edits:
+        return None
+    return _prop_apply_edits(a, n, edits, index)
+
+
+def prop_patch(a, n: int, p, pn: int):
+    hdr = _prop_map_header(p, pn)
+    if hdr is None:
+        return None
+    p_count, p_cur = hdr
+
+    edits = []
+    index = {}
+    for _ in range(p_count):
+        kr, kid, val_off = _decode_prop_id(p, pn, p_cur)
+        if kr != 1:
+            return None  # patch keys must be nonnegative integers
+        pair_end = F.skip_one(p, pn, val_off)
+        if not pair_end:
+            return None
+        if kid in index:
+            return None  # duplicate key in patch
+        if pair_end - val_off == 1 and p[val_off] == F.MP_NIL:
+            edits.append([kid, b"", True, False])
+        else:
+            edits.append([kid, bytes(p[val_off:pair_end]), False, False])
+        index[kid] = len(edits) - 1
+        p_cur = pair_end
+
+    if p_cur != pn:
+        return None  # trailing bytes in patch
+
+    return _prop_apply_edits(a, n, edits, index)

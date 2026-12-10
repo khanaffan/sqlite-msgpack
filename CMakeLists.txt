@@ -144,6 +144,7 @@ if(MSGPACK_BUILD_TESTS)
     add_msgpack_test(msgpack_spec_p8 test_spec_p8_schema.c)
     add_msgpack_test(msgpack_spec_p9 test_spec_p9_typed_primitives.c)
     add_msgpack_test(msgpack_spec_p10 test_spec_p10_timestamp.c)
+    add_msgpack_test(msgpack_spec_p11 test_spec_p11_propbag.c)
 
     # C++ Blob API unit tests, the cross-language vector generator and the C++
     # corpus runner live in cpp/CMakeLists.txt (built via add_subdirectory).
@@ -210,6 +211,12 @@ if(MSGPACK_BUILD_BENCH)
     target_compile_definitions(bench_msgpack_vs_json PRIVATE SQLITE_CORE)
     target_link_libraries(bench_msgpack_vs_json PRIVATE sqlite3_amalg msgpack_static)
     target_platform_libs(bench_msgpack_vs_json PRIVATE)
+
+    add_executable(bench_propbag tests/bench_propbag.c)
+    target_include_directories(bench_propbag PRIVATE include)
+    target_compile_definitions(bench_propbag PRIVATE SQLITE_CORE)
+    target_link_libraries(bench_propbag PRIVATE sqlite3_amalg msgpack_static)
+    target_platform_libs(bench_propbag PRIVATE)
 
     # run_bench — build and run, print table to stdout
     add_custom_target(run_bench

@@ -207,5 +207,25 @@
     {"base":"{\"x\":{\"y\":[1,2,3]}}","path":"$","recursive":true,"rows":[{"fullkey":"$","path":"$","id":0,"type":"map"},{"fullkey":"$.x","path":"$","id":3,"type":"map"},{"fullkey":"$.x.y","path":"$.x","id":6,"type":"array"},{"fullkey":"$.x.y[0]","path":"$.x.y","id":7,"type":"integer"},{"fullkey":"$.x.y[1]","path":"$.x.y","id":8,"type":"integer"},{"fullkey":"$.x.y[2]","path":"$.x.y","id":9,"type":"integer"}]},
     {"base":"{\"users\":[{\"name\":\"A\"},{\"name\":\"B\"}]}","path":"$","recursive":true,"rows":[{"fullkey":"$","path":"$","id":0,"type":"map"},{"fullkey":"$.users","path":"$","id":7,"type":"array"},{"fullkey":"$.users[0]","path":"$.users","id":8,"type":"map"},{"fullkey":"$.users[0].name","path":"$.users[0]","id":14,"type":"text"},{"fullkey":"$.users[1]","path":"$.users","id":16,"type":"map"},{"fullkey":"$.users[1].name","path":"$.users[1]","id":22,"type":"text"}]},
     {"base":"{\"users\":[{\"name\":\"A\"},{\"name\":\"B\"}]}","path":"$.users","recursive":false,"rows":[{"key":"","index":0,"fullkey":"$.users[0]","path":"$.users","id":8,"type":"map"},{"key":"","index":1,"fullkey":"$.users[1]","path":"$.users","id":16,"type":"map"}]},
-    {"base":"[1,[2,3],4]","path":"$","recursive":true,"rows":[{"fullkey":"$","path":"$","id":0,"type":"array"},{"fullkey":"$[0]","path":"$","id":1,"type":"integer"},{"fullkey":"$[1]","path":"$","id":2,"type":"array"},{"fullkey":"$[1][0]","path":"$[1]","id":3,"type":"integer"},{"fullkey":"$[1][1]","path":"$[1]","id":4,"type":"integer"},{"fullkey":"$[2]","path":"$","id":5,"type":"integer"}]}]
+    {"base":"[1,[2,3],4]","path":"$","recursive":true,"rows":[{"fullkey":"$","path":"$","id":0,"type":"array"},{"fullkey":"$[0]","path":"$","id":1,"type":"integer"},{"fullkey":"$[1]","path":"$","id":2,"type":"array"},{"fullkey":"$[1][0]","path":"$[1]","id":3,"type":"integer"},{"fullkey":"$[1][1]","path":"$[1]","id":4,"type":"integer"},{"fullkey":"$[2]","path":"$","id":5,"type":"integer"}]}],
+  "propbag":[
+    {"op":"prop_object","entries":[],"hex":"80"},
+    {"op":"prop_object","entries":[["0",{"k":"int","v":"42"}],["1",{"k":"str","v":"Alice"}],["200",{"k":"nil"}],["70000",{"k":"bool","v":true}],["4294967296",{"k":"real","v":3.5}]],"hex":"85002a01a5416c696365ccc8c0ce00011170c3cf0000000100000000cb400c000000000000"},
+    {"op":"prop_object","entries":[["-1",{"k":"int","v":"1"}]],"hex":""},
+    {"op":"prop_object","entries":[["5",{"k":"int","v":"1"}],["5",{"k":"int","v":"2"}]],"hex":""},
+    {"op":"prop_get_has","base_hex":"84000a01a5416c69636502c0ccc8c3","key":"0","has":true,"type":"integer","value_hex":"0a"},
+    {"op":"prop_get_has","base_hex":"84000a01a5416c69636502c0ccc8c3","key":"1","has":true,"type":"text","value_hex":"a5416c696365"},
+    {"op":"prop_get_has","base_hex":"84000a01a5416c69636502c0ccc8c3","key":"2","has":true,"type":"null","value_hex":"c0"},
+    {"op":"prop_get_has","base_hex":"84000a01a5416c69636502c0ccc8c3","key":"200","has":true,"type":"true","value_hex":"c3"},
+    {"op":"prop_get_has","base_hex":"84000a01a5416c69636502c0ccc8c3","key":"999","has":false,"type":"null","value_hex":"c0"},
+    {"op":"prop_get_has","base_hex":"84000a01a5416c69636502c0ccc8c3","key":"-1","has":false,"type":"null","value_hex":"c0"},
+    {"op":"prop_get_has","base_hex":"82a16b07d200000005a466697665","key":"5","has":true,"type":"text","value_hex":"a466697665"},
+    {"op":"prop_get_has","base_hex":"82a16b07d200000005a466697665","key":"9","has":false,"type":"null","value_hex":"c0"},
+    {"op":"prop_set","base_hex":"84000a01a5416c69636502c0ccc8c3","edits":[["1",{"k":"str","v":"Bob"}],["3",{"k":"int","v":"99"}],["4",{"k":"nil"}]],"hex":"86000a01a3426f6202c0ccc8c3036304c0"},
+    {"op":"prop_set","base_hex":"84000a01a5416c69636502c0ccc8c3","edits":[["1",{"k":"int","v":"1"}],["1",{"k":"int","v":"2"}]],"hex":"84000a01a5416c69636502c0ccc8c3"},
+    {"op":"prop_set","base_hex":"82a16b07d200000005a466697665","edits":[["5",{"k":"str","v":"FIVE"}],["10",{"k":"int","v":"10"}]],"hex":"83a16b0705a4464956450a0a"},
+    {"op":"prop_remove","base_hex":"84000a01a5416c69636502c0ccc8c3","keys":["1","200","999"],"hex":"82000a02c0"},
+    {"op":"prop_remove","base_hex":"82a16b07d200000005a466697665","keys":["5"],"hex":"81a16b07"},
+    {"op":"prop_patch","base_hex":"84000a01a5416c69636502c0ccc8c3","patch_hex":"83006401c0cd01f4a36e6577","hex":"84006402c0ccc8c3cd01f4a36e6577"},
+    {"op":"prop_patch","base_hex":"82a16b07d200000005a466697665","patch_hex":"8205c00606","hex":"82a16b070606"}]
 }

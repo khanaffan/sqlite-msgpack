@@ -1,5 +1,7 @@
 package msgpackblob
 
+import "math"
+
 const (
 	editSet      = 0
 	editInsert   = 1
@@ -419,4 +421,362 @@ func mergePatchInto(out *[]byte, a []byte, n, ia int, p []byte, np, ip, depth in
 	encMapHeader(out, newCount)
 	*out = append(*out, tmp...)
 	return rcOK
+}
+
+// ── integer-keyed property bags ───────────────────────────────────────
+
+func propMapHeader(a []byte, n int) (count int, off int, ok bool) {
+	if n == 0 {
+		return 0, 0, false
+	}
+	b := a[0]
+	var raw uint32
+	switch {
+	case (b & 0xf0) == mpFixmapMask:
+		raw, off = uint32(b&0x0f), 1
+	case b == mpMap16 && n >= 3:
+		raw, off = read16(a, 1), 3
+	case b == mpMap32 && n >= 5:
+		raw, off = read32(a, 1), 5
+	default:
+		return 0, 0, false
+	}
+	if uint64(raw) > uint64(n-off)/2 {
+		return 0, 0, false
+	}
+	return int(raw), off, true
+}
+
+// decodePropID decodes a map key at offset off as a property ID.
+// Returns:
+//
+//	 1: valid nonnegative integer key in [0, math.MaxInt64] (id, next set)
+//	 0: non-integer key (e.g. string); next set to end of key
+//	-1: negative integer, uint64 > math.MaxInt64, or malformed key
+func decodePropID(a []byte, n, off int) (status int, id int64, next int) {
+	if off >= n {
+		return -1, 0, 0
+	}
+	b := a[off]
+	if b <= 0x7f {
+		return 1, int64(b), off + 1
+	}
+	if b >= 0xe0 {
+		return -1, 0, 0
+	}
+	switch b {
+	case mpUint8:
+		if off+2 > n {
+			return -1, 0, 0
+		}
+		return 1, int64(a[off+1]), off + 2
+	case mpUint16:
+		if off+3 > n {
+			return -1, 0, 0
+		}
+		return 1, int64(read16(a, off+1)), off + 3
+	case mpUint32:
+		if off+5 > n {
+			return -1, 0, 0
+		}
+		return 1, int64(read32(a, off+1)), off + 5
+	case mpUint64:
+		if off+9 > n {
+			return -1, 0, 0
+		}
+		u := read64(a, off+1)
+		if u > math.MaxInt64 {
+			return -1, 0, 0
+		}
+		return 1, int64(u), off + 9
+	case mpInt8:
+		if off+2 > n {
+			return -1, 0, 0
+		}
+		v := int8(a[off+1])
+		if v < 0 {
+			return -1, 0, 0
+		}
+		return 1, int64(v), off + 2
+	case mpInt16:
+		if off+3 > n {
+			return -1, 0, 0
+		}
+		v := int16(read16(a, off+1))
+		if v < 0 {
+			return -1, 0, 0
+		}
+		return 1, int64(v), off + 3
+	case mpInt32:
+		if off+5 > n {
+			return -1, 0, 0
+		}
+		v := int32(read32(a, off+1))
+		if v < 0 {
+			return -1, 0, 0
+		}
+		return 1, int64(v), off + 5
+	case mpInt64:
+		if off+9 > n {
+			return -1, 0, 0
+		}
+		v := int64(read64(a, off+1))
+		if v < 0 {
+			return -1, 0, 0
+		}
+		return 1, v, off + 9
+	}
+	nxt := skipOne(a, n, off)
+	if nxt == 0 {
+		return -1, 0, 0
+	}
+	return 0, 0, nxt
+}
+
+type propEdit struct {
+	id         int64
+	encodedVal []byte
+	isDelete   bool
+	used       bool
+}
+
+func propApplyEdits(a []byte, edits []propEdit, index map[int64]int) ([]byte, bool) {
+	n := len(a)
+	count, cur, ok := propMapHeader(a, n)
+	if !ok {
+		return nil, false
+	}
+
+	seen := make(map[int64]struct{}, count)
+	var tmp []byte
+	var kept uint32
+
+	for j := 0; j < count; j++ {
+		kr, id, valOff := decodePropID(a, n, cur)
+		if kr < 0 {
+			return nil, false
+		}
+		pairEnd := skipOne(a, n, valOff)
+		if pairEnd == 0 {
+			return nil, false
+		}
+
+		if kr == 1 {
+			if _, dup := seen[id]; dup {
+				return nil, false
+			}
+			seen[id] = struct{}{}
+			if idx, found := index[id]; found {
+				ed := &edits[idx]
+				ed.used = true
+				if !ed.isDelete {
+					encUnsigned(&tmp, uint64(id))
+					tmp = append(tmp, ed.encodedVal...)
+					kept++
+				}
+			} else {
+				tmp = append(tmp, a[cur:pairEnd]...)
+				kept++
+			}
+		} else {
+			tmp = append(tmp, a[cur:pairEnd]...)
+			kept++
+		}
+		cur = pairEnd
+	}
+	if cur != n {
+		return nil, false
+	}
+
+	for i := range edits {
+		ed := &edits[i]
+		if ed.used || ed.isDelete {
+			continue
+		}
+		encUnsigned(&tmp, uint64(ed.id))
+		tmp = append(tmp, ed.encodedVal...)
+		kept++
+	}
+
+	if len(tmp)+5 > MaxOutput {
+		return nil, false
+	}
+	out := make([]byte, 0, len(tmp)+5)
+	encMapHeader(&out, kept)
+	out = append(out, tmp...)
+	return out, true
+}
+
+func propObject(entries []PropEntry) ([]byte, bool) {
+	if len(entries) > MaxOutput {
+		return nil, false
+	}
+	seen := make(map[int64]struct{}, len(entries))
+	var tmp []byte
+	for _, e := range entries {
+		if e.Key < 0 {
+			return nil, false
+		}
+		if _, dup := seen[e.Key]; dup {
+			return nil, false
+		}
+		seen[e.Key] = struct{}{}
+		encUnsigned(&tmp, uint64(e.Key))
+		encodeValue(&tmp, e.Value)
+		if len(tmp)+5 > MaxOutput {
+			return nil, false
+		}
+	}
+	out := make([]byte, 0, len(tmp)+5)
+	encMapHeader(&out, uint32(len(entries)))
+	out = append(out, tmp...)
+	return out, true
+}
+
+func propGet(a []byte, key int64) Value {
+	if key < 0 {
+		return Nil()
+	}
+	n := len(a)
+	count, cur, ok := propMapHeader(a, n)
+	if !ok {
+		return Nil()
+	}
+
+	found := false
+	foundStart, foundEnd := 0, 0
+	for j := 0; j < count; j++ {
+		kr, id, valOff := decodePropID(a, n, cur)
+		if kr < 0 {
+			return Nil()
+		}
+		pairEnd := skipOne(a, n, valOff)
+		if pairEnd == 0 {
+			return Nil()
+		}
+		if kr == 1 && id == key {
+			if found {
+				return Nil()
+			}
+			found = true
+			foundStart = valOff
+			foundEnd = pairEnd
+		}
+		cur = pairEnd
+	}
+	if cur != n || !found {
+		return Nil()
+	}
+	return decodeElement(a, n, foundStart, foundEnd)
+}
+
+func propHas(a []byte, key int64) bool {
+	if key < 0 {
+		return false
+	}
+	n := len(a)
+	count, cur, ok := propMapHeader(a, n)
+	if !ok {
+		return false
+	}
+
+	found := false
+	for j := 0; j < count; j++ {
+		kr, id, valOff := decodePropID(a, n, cur)
+		if kr < 0 {
+			return false
+		}
+		pairEnd := skipOne(a, n, valOff)
+		if pairEnd == 0 {
+			return false
+		}
+		if kr == 1 && id == key {
+			if found {
+				return false
+			}
+			found = true
+		}
+		cur = pairEnd
+	}
+	return cur == n && found
+}
+
+func propSetMany(a []byte, editsIn []PropEntry) ([]byte, bool) {
+	if len(editsIn) == 0 {
+		return nil, false
+	}
+	edits := make([]propEdit, 0, len(editsIn))
+	index := make(map[int64]int, len(editsIn))
+
+	for _, e := range editsIn {
+		if e.Key < 0 {
+			return nil, false
+		}
+		if _, dup := index[e.Key]; dup {
+			return nil, false
+		}
+		var valBuf []byte
+		encodeValue(&valBuf, e.Value)
+		index[e.Key] = len(edits)
+		edits = append(edits, propEdit{id: e.Key, encodedVal: valBuf})
+	}
+	return propApplyEdits(a, edits, index)
+}
+
+func propRemove(a []byte, keys []int64) ([]byte, bool) {
+	if len(keys) == 0 {
+		return nil, false
+	}
+	edits := make([]propEdit, 0, len(keys))
+	index := make(map[int64]int, len(keys))
+
+	for _, k := range keys {
+		if k < 0 {
+			return nil, false
+		}
+		if _, dup := index[k]; !dup {
+			index[k] = len(edits)
+			edits = append(edits, propEdit{id: k, isDelete: true})
+		}
+	}
+	return propApplyEdits(a, edits, index)
+}
+
+func propPatch(a []byte, p []byte) ([]byte, bool) {
+	pn := len(p)
+	pCount, pCur, ok := propMapHeader(p, pn)
+	if !ok {
+		return nil, false
+	}
+
+	edits := make([]propEdit, 0, pCount)
+	index := make(map[int64]int, pCount)
+
+	for j := 0; j < pCount; j++ {
+		kr, id, valOff := decodePropID(p, pn, pCur)
+		if kr != 1 {
+			return nil, false
+		}
+		pairEnd := skipOne(p, pn, valOff)
+		if pairEnd == 0 {
+			return nil, false
+		}
+		if _, dup := index[id]; dup {
+			return nil, false
+		}
+
+		ed := propEdit{id: id}
+		if pairEnd-valOff == 1 && p[valOff] == mpNil {
+			ed.isDelete = true
+		} else {
+			ed.encodedVal = p[valOff:pairEnd]
+		}
+		index[id] = len(edits)
+		edits = append(edits, ed)
+		pCur = pairEnd
+	}
+	if pCur != pn {
+		return nil, false
+	}
+	return propApplyEdits(a, edits, index)
 }

@@ -358,6 +358,126 @@ int main() {
     add_iter("{\"users\":[{\"name\":\"A\"},{\"name\":\"B\"}]}", "$.users", false);
     add_iter("[1,[2,3],4]", "$", true);
 
+    /* ── propbag: integer-keyed property bags ─────────────────────── */
+    Section propbag("propbag");
+    {
+        auto encode_pairs = [&](const std::vector<std::pair<int64_t, Spec>>& entries) {
+            std::string arr = "[";
+            for (size_t i = 0; i < entries.size(); i++) {
+                if (i) arr += ",";
+                arr += "[" + q(std::to_string(entries[i].first)) + "," + entries[i].second.json + "]";
+            }
+            return arr + "]";
+        };
+        auto to_cpp_pairs = [&](const std::vector<std::pair<int64_t, Spec>>& entries) {
+            std::vector<std::pair<int64_t, Value>> out;
+            for (const auto& e : entries) out.emplace_back(e.first, e.second.v);
+            return out;
+        };
+
+        /* prop_object */
+        auto add_po = [&](const std::vector<std::pair<int64_t, Spec>>& entries) {
+            Blob res = Blob::prop_object(to_cpp_pairs(entries));
+            propbag.add(Obj().s("op", "prop_object")
+                        .raw("entries", encode_pairs(entries))
+                        .s("hex", to_hex(res)).str());
+        };
+        add_po({});
+        add_po({{0, sp_int(42)}, {1, sp_str("Alice")}, {200, sp_nil()},
+                {70000, sp_bool(true)}, {4294967296LL, sp_real(3.5, "3.5")}});
+        add_po({{-1, sp_int(1)}});
+        add_po({{5, sp_int(1)}, {5, sp_int(2)}});
+
+        /* Base property bag for get/has/set/remove/patch */
+        Blob base = Blob::prop_object({
+            {0, Value::integer(10)},
+            {1, Value::string("Alice")},
+            {2, Value::nil()},
+            {200, Value::boolean(true)}
+        });
+        std::string base_hex = to_hex(base);
+
+        /* prop_get & prop_has */
+        auto add_get_has = [&](const std::string& bhex, int64_t key) {
+            Blob b(from_hex(bhex));
+            bool has = b.prop_has(key);
+            Value v = b.prop_get(key);
+            propbag.add(Obj().s("op", "prop_get_has")
+                        .s("base_hex", bhex)
+                        .s("key", std::to_string(key))
+                        .b("has", has)
+                        .s("type", type_str(v.type()))
+                        .s("value_hex", to_hex(Builder::quote(v))).str());
+        };
+        add_get_has(base_hex, 0);
+        add_get_has(base_hex, 1);
+        add_get_has(base_hex, 2);    /* explicit nil: has=true, type=nil */
+        add_get_has(base_hex, 200);
+        add_get_has(base_hex, 999);  /* absent: has=false, type=nil */
+        add_get_has(base_hex, -1);   /* negative key */
+
+        /* Non-canonical int32(5) key + mixed string key */
+        Builder mb;
+        mb.map_header(2).string("k").integer(7).int32(5).string("five");
+        std::string mixed_hex = to_hex(mb.build());
+        add_get_has(mixed_hex, 5);
+        add_get_has(mixed_hex, 9);
+
+        /* prop_set */
+        auto add_set = [&](const std::string& bhex, const std::vector<std::pair<int64_t, Spec>>& edits) {
+            Blob b(from_hex(bhex));
+            Blob res = b.prop_set(to_cpp_pairs(edits));
+            propbag.add(Obj().s("op", "prop_set")
+                        .s("base_hex", bhex)
+                        .raw("edits", encode_pairs(edits))
+                        .s("hex", to_hex(res)).str());
+        };
+        add_set(base_hex, {{1, sp_str("Bob")}, {3, sp_int(99)}, {4, sp_nil()}});
+        add_set(base_hex, {{1, sp_int(1)}, {1, sp_int(2)}}); /* dup edit -> unchanged */
+        add_set(mixed_hex, {{5, sp_str("FIVE")}, {10, sp_int(10)}});
+
+        /* prop_remove */
+        auto add_rem = [&](const std::string& bhex, const std::vector<int64_t>& keys) {
+            Blob b(from_hex(bhex));
+            Blob res = b.prop_remove(keys);
+            std::string karr = "[";
+            for (size_t i = 0; i < keys.size(); i++) {
+                if (i) karr += ",";
+                karr += q(std::to_string(keys[i]));
+            }
+            karr += "]";
+            propbag.add(Obj().s("op", "prop_remove")
+                        .s("base_hex", bhex)
+                        .raw("keys", karr)
+                        .s("hex", to_hex(res)).str());
+        };
+        add_rem(base_hex, {1, 200, 999});
+        add_rem(mixed_hex, {5});
+
+        /* prop_patch */
+        Blob patch1 = Blob::prop_object({
+            {0, Value::integer(100)},
+            {1, Value::nil()},          /* delete key 1 */
+            {500, Value::string("new")} /* insert key 500 */
+        });
+        {
+            Blob res = base.prop_patch(patch1);
+            propbag.add(Obj().s("op", "prop_patch")
+                        .s("base_hex", base_hex)
+                        .s("patch_hex", to_hex(patch1))
+                        .s("hex", to_hex(res)).str());
+        }
+        {
+            Blob m(from_hex(mixed_hex));
+            Blob p2 = Blob::prop_object({{5, Value::nil()}, {6, Value::integer(6)}});
+            Blob res = m.prop_patch(p2);
+            propbag.add(Obj().s("op", "prop_patch")
+                        .s("base_hex", mixed_hex)
+                        .s("patch_hex", to_hex(p2))
+                        .s("hex", to_hex(res)).str());
+        }
+    }
+
     /* ── emit document ────────────────────────────────────────────── */
     std::ostringstream out;
     out << "{\n  "
@@ -368,7 +488,8 @@ int main() {
         << mutate.str() << ",\n  "
         << extract.str() << ",\n  "
         << array_length.str() << ",\n  "
-        << iterate.str() << "\n}\n";
+        << iterate.str() << ",\n  "
+        << propbag.str() << "\n}\n";
     std::fputs(out.str().c_str(), stdout);
     return 0;
 }

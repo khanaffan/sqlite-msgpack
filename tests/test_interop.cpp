@@ -1106,6 +1106,93 @@ static void test_vtab_vs_iterator(sqlite3 *db) {
 }
 
 /* ────────────────────────────────────────────────────────────────── */
+/*  TEST 11: Integer-keyed property bags (C++ ↔ SQLite byte-exact)  */
+/* ────────────────────────────────────────────────────────────────── */
+
+static void test_propbag_interop(sqlite3 *db) {
+    SECTION("propbag interop");
+    using namespace msgpack;
+
+    auto compare_hex = [&](const char *sql, const Blob &cpp_blob, const char *label) {
+        char *sql_hex = exec_text(db, sql);
+        char *cpp_hex = exec_text_blob(db, "SELECT hex(?1)",
+                                       cpp_blob.data(), cpp_blob.size());
+        bool match = (sql_hex && cpp_hex && std::strcmp(sql_hex, cpp_hex) == 0);
+        CHECK(match, label);
+        if (!match && sql_hex && cpp_hex) {
+            std::fprintf(stderr, "  SQL: %s\n  CPP: %s\n", sql_hex, cpp_hex);
+        }
+        sqlite3_free(sql_hex);
+        sqlite3_free(cpp_hex);
+    };
+
+    /* prop_object byte-identity */
+    Blob bag = Blob::prop_object({
+        {0, Value::integer(10)},
+        {1, Value::string("Alice")},
+        {2, Value::nil()},
+        {200, Value::real(3.5)}
+    });
+    compare_hex(
+        "SELECT hex(msgpack_prop_object(0, 10, 1, 'Alice', 2, NULL, 200, 3.5))",
+        bag, "propbag: prop_object byte-identical");
+
+    /* SQL reads C++ property bag */
+    CHECK(exec_int_blob(db, "SELECT msgpack_prop_get(?1, 0)", bag.data(), bag.size()) == 10,
+          "propbag: sql prop_get(0)");
+    CHECK(exec_int_blob(db, "SELECT msgpack_prop_has(?1, 2)", bag.data(), bag.size()) == 1,
+          "propbag: sql prop_has(2) explicit nil");
+    CHECK(exec_int_blob(db, "SELECT msgpack_prop_has(?1, 999)", bag.data(), bag.size()) == 0,
+          "propbag: sql prop_has(999) absent");
+
+    /* prop_set byte-identity */
+    Blob bag_set = bag.prop_set({
+        {1, Value::string("Bob")},
+        {3, Value::integer(99)},
+        {4, Value::nil()}
+    });
+    compare_hex(
+        "SELECT hex(msgpack_prop_set("
+        "  msgpack_prop_object(0, 10, 1, 'Alice', 2, NULL, 200, 3.5),"
+        "  1, 'Bob', 3, 99, 4, NULL))",
+        bag_set, "propbag: prop_set byte-identical");
+
+    /* prop_remove byte-identity */
+    Blob bag_rem = bag.prop_remove(std::vector<int64_t>{1, 200, 999});
+    compare_hex(
+        "SELECT hex(msgpack_prop_remove("
+        "  msgpack_prop_object(0, 10, 1, 'Alice', 2, NULL, 200, 3.5),"
+        "  1, 200, 999))",
+        bag_rem, "propbag: prop_remove byte-identical");
+
+    /* prop_patch byte-identity */
+    Blob patch = Blob::prop_object({
+        {0, Value::integer(100)},
+        {1, Value::nil()},
+        {500, Value::string("new")}
+    });
+    Blob bag_patch = bag.prop_patch(patch);
+    compare_hex(
+        "SELECT hex(msgpack_prop_patch("
+        "  msgpack_prop_object(0, 10, 1, 'Alice', 2, NULL, 200, 3.5),"
+        "  msgpack_prop_object(0, 100, 1, NULL, 500, 'new')))",
+        bag_patch, "propbag: prop_patch byte-identical");
+
+    /* C++ reads SQL-mutated property bag */
+    auto sql_bag = exec_blob(db,
+        "SELECT msgpack_prop_patch("
+        "  msgpack_prop_object(0, 10, 1, 'Alice', 2, NULL),"
+        "  msgpack_prop_object(1, NULL, 7, 'seven'))");
+    Blob from_sql(sql_bag.data(), sql_bag.size());
+    CHECK(from_sql.prop_get(0).as_int64() == 10, "propbag: cpp reads sql key 0");
+    CHECK(!from_sql.prop_has(1), "propbag: cpp sees key 1 deleted");
+    CHECK(from_sql.prop_has(2) && from_sql.prop_get(2).is_nil(),
+          "propbag: cpp sees key 2 explicit nil");
+    CHECK(from_sql.prop_get(7).as_string() == "seven",
+          "propbag: cpp reads sql key 7");
+}
+
+/* ────────────────────────────────────────────────────────────────── */
 /*  main                                                            */
 /* ────────────────────────────────────────────────────────────────── */
 
@@ -1143,6 +1230,7 @@ int main() {
     test_json_roundtrip(db);
     test_chained_mutations(db);
     test_vtab_vs_iterator(db);
+    test_propbag_interop(db);
 
     sqlite3_close(db);
 

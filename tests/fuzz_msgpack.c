@@ -102,6 +102,15 @@ static sqlite3_stmt *g_sv_fuzz_text = NULL;
 /* Schema validation: blob data + fuzzed schema blob */
 static sqlite3_stmt *g_sv_fuzz_blob = NULL;
 
+/* Phase 11: Integer-keyed property bags & msgpack_props vtab */
+static sqlite3_stmt *g_prop_valid   = NULL;
+static sqlite3_stmt *g_prop_get     = NULL;
+static sqlite3_stmt *g_prop_has     = NULL;
+static sqlite3_stmt *g_prop_set     = NULL;
+static sqlite3_stmt *g_prop_remove  = NULL;
+static sqlite3_stmt *g_prop_patch   = NULL;
+static sqlite3_stmt *g_prop_vtab    = NULL;
+
 static void prep(sqlite3_stmt **pp, const char *sql) {
   if (sqlite3_prepare_v2(g_db, sql, -1, pp, NULL) != SQLITE_OK) {
     abort();
@@ -239,6 +248,20 @@ int LLVMFuzzerInitialize(int *argc, char ***argv) {
     "SELECT msgpack_schema_validate(?1, ?2)");
   prep(&g_sv_fuzz_blob,
     "SELECT msgpack_schema_validate(?1, ?2)");
+
+  /* ── Phase 11: Integer-keyed property bags & msgpack_props vtab ── */
+  if (sqlite3_exec(g_db,
+        "CREATE VIRTUAL TABLE temp.fuzz_props USING msgpack_props("
+        "  p0 0, p1 1, p2 2, p99 99, pbig 9223372036854775807)",
+        NULL, NULL, NULL) != SQLITE_OK) abort();
+  prep(&g_prop_valid,  "SELECT msgpack_prop_valid(?1)");
+  prep(&g_prop_get,    "SELECT msgpack_prop_get(?1, 1)");
+  prep(&g_prop_has,    "SELECT msgpack_prop_has(?1, 1)");
+  prep(&g_prop_set,    "SELECT msgpack_prop_set(?1, 1, 42, 99, 'x')");
+  prep(&g_prop_remove, "SELECT msgpack_prop_remove(?1, 0, 1)");
+  prep(&g_prop_patch,  "SELECT msgpack_prop_patch(?1, ?1)");
+  prep(&g_prop_vtab,
+    "SELECT p0, p1, p2, p99, pbig, _present FROM temp.fuzz_props WHERE _data = ?1");
   return 0;
 }
 
@@ -307,6 +330,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   /* ── Virtual tables ─────────────────────────────────────────────── */
   run_blob(g_each, data, size);
   run_blob(g_tree, data, size);
+  run_blob(g_prop_valid,  data, size);
+  run_blob(g_prop_get,    data, size);
+  run_blob(g_prop_has,    data, size);
+  run_blob(g_prop_set,    data, size);
+  run_blob(g_prop_remove, data, size);
+  run_blob(g_prop_patch,  data, size);
+  run_blob(g_prop_vtab,   data, size);
   if (pathsz > 0) {
     run_blob_text(g_each_path, blob, blobsz, pathbuf, pathsz);
     run_blob_text(g_tree_path, blob, blobsz, pathbuf, pathsz);

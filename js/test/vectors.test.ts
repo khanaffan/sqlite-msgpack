@@ -155,3 +155,44 @@ test("iterate each + tree", () => {
     }
   }
 });
+
+test("propbag", () => {
+  for (const v of vectors.propbag) {
+    switch (v.op) {
+      case "prop_object": {
+        const entries: [bigint, Value][] = v.entries.map(([k, spec]: [string, any]) => [BigInt(k), buildValue(spec)]);
+        assert.equal(Blob.propObject(entries).hex(), v.hex, JSON.stringify(v));
+        break;
+      }
+      case "prop_get_has": {
+        const base = new Blob(hexToBytes(v.base_hex));
+        const key = BigInt(v.key);
+        assert.equal(base.propHas(key), v.has, JSON.stringify(v));
+        const got = base.propGet(key);
+        assert.equal(got.type(), v.type, JSON.stringify(v));
+        assert.equal(Builder.quote(got).hex(), v.value_hex, JSON.stringify(v));
+        break;
+      }
+      case "prop_set": {
+        const base = new Blob(hexToBytes(v.base_hex));
+        const edits: [bigint, Value][] = v.edits.map(([k, spec]: [string, any]) => [BigInt(k), buildValue(spec)]);
+        assert.equal(base.propSetMany(edits).hex(), v.hex, JSON.stringify(v));
+        break;
+      }
+      case "prop_remove": {
+        const base = new Blob(hexToBytes(v.base_hex));
+        const keys: bigint[] = v.keys.map((k: string) => BigInt(k));
+        assert.equal(base.propRemove(...keys).hex(), v.hex, JSON.stringify(v));
+        break;
+      }
+      case "prop_patch": {
+        const base = new Blob(hexToBytes(v.base_hex));
+        const patch = new Blob(hexToBytes(v.patch_hex));
+        assert.equal(base.propPatch(patch).hex(), v.hex, JSON.stringify(v));
+        break;
+      }
+      default:
+        throw new Error("unknown propbag op " + v.op);
+    }
+  }
+});

@@ -184,5 +184,97 @@ class TestNonUtf8(unittest.TestCase):
         self.assertEqual(rebuilt.hex(), "a4ff80fec0")
 
 
+class TestPropBag(unittest.TestCase):
+    INT64_MAX = (1 << 63) - 1
+
+    def test_prop_object_mapping_and_iterable(self):
+        b1 = Blob.prop_object({0: Value.integer(10), 200: Value.string("hi")})
+        b2 = Blob.prop_object([(0, Value.integer(10)), (200, Value.string("hi"))])
+        self.assertEqual(b1, b2)
+        self.assertEqual(b1.prop_get(0).as_int64(), 10)
+        self.assertEqual(b1.prop_get(200).as_string(), "hi")
+        self.assertEqual(Blob.prop_object({}).hex(), "80")
+
+    def test_prop_object_rejects_invalid_keys(self):
+        for bad in [
+            [(-1, Value.integer(1))],
+            [(self.INT64_MAX + 1, Value.integer(1))],
+            [(True, Value.integer(1))],
+            [(False, Value.integer(1))],
+            [("0", Value.integer(1))],
+            [(1, Value.integer(1)), (1, Value.integer(2))],
+        ]:
+            self.assertTrue(Blob.prop_object(bad).empty(), bad)
+
+    def test_prop_get_has_validation_and_edge_cases(self):
+        b = Blob.prop_object({0: Value.nil(), self.INT64_MAX: Value.integer(7)})
+        self.assertTrue(b.prop_has(0))
+        self.assertTrue(b.prop_get(0).is_nil())
+        self.assertTrue(b.prop_has(self.INT64_MAX))
+        self.assertEqual(b.prop_get(self.INT64_MAX).as_int64(), 7)
+        self.assertFalse(b.prop_has(True))
+        self.assertFalse(b.prop_has(False))
+        self.assertFalse(b.prop_has(-1))
+        self.assertFalse(b.prop_has(self.INT64_MAX + 1))
+        self.assertTrue(b.prop_get(True).is_nil())
+
+        # Duplicate matching key in map -> nil / False
+        dup = Blob(bytes.fromhex("82010a0114"))
+        self.assertFalse(dup.prop_has(1))
+        self.assertTrue(dup.prop_get(1).is_nil())
+
+        # Trailing byte -> nil / False
+        trailing = Blob(b.data() + b"\x00")
+        self.assertFalse(trailing.prop_has(0))
+        self.assertTrue(trailing.prop_get(0).is_nil())
+
+    def test_prop_set_forms_and_validation(self):
+        b = Blob.prop_object({1: Value.integer(10)})
+        b2 = b.prop_set(2, Value.nil())
+        self.assertTrue(b2.prop_has(2))
+        self.assertTrue(b2.prop_get(2).is_nil())
+        b3 = b2.prop_set({1: Value.integer(20), 3: Value.string("x")})
+        self.assertEqual(b3.prop_get(1).as_int64(), 20)
+        self.assertEqual(b3.prop_get(3).as_string(), "x")
+
+        # Invalid edits leave blob unchanged
+        self.assertEqual(b.prop_set(-1, Value.integer(1)), b)
+        self.assertEqual(b.prop_set(True, Value.integer(1)), b)
+        self.assertEqual(b.prop_set(self.INT64_MAX + 1, Value.integer(1)), b)
+        self.assertEqual(b.prop_set([(1, Value.integer(1)), (1, Value.integer(2))]), b)
+
+    def test_prop_remove_forms_and_validation(self):
+        b = Blob.prop_object({1: Value.integer(1), 2: Value.integer(2), 3: Value.integer(3)})
+        self.assertFalse(b.prop_remove(2).prop_has(2))
+        r = b.prop_remove(1, 3)
+        self.assertFalse(r.prop_has(1))
+        self.assertTrue(r.prop_has(2))
+        self.assertFalse(r.prop_has(3))
+        self.assertEqual(b.prop_remove([1, 3]), r)
+        # Duplicate remove keys deduplicated
+        self.assertEqual(b.prop_remove(1, 1), b.prop_remove(1))
+        # Invalid keys leave blob unchanged
+        self.assertEqual(b.prop_remove(-1), b)
+        self.assertEqual(b.prop_remove(True), b)
+        self.assertEqual(b.prop_remove("1"), b)
+
+    def test_prop_patch_validation(self):
+        base = Blob.prop_object({1: Value.integer(1), 2: Value.integer(2)})
+        # Non-int key in patch rejected
+        bad_patch = Blob.from_json('{"a":1}')
+        self.assertEqual(base.prop_patch(bad_patch), base)
+        # Duplicate key in patch rejected
+        dup_patch = Blob(bytes.fromhex("82010a0114"))
+        self.assertEqual(base.prop_patch(dup_patch), base)
+        # Trailing byte in patch rejected
+        good_patch = Blob.prop_object({1: Value.nil(), 3: Value.integer(3)})
+        self.assertEqual(base.prop_patch(Blob(good_patch.data() + b"\x00")), base)
+        # Valid patch deletes 1 and inserts 3
+        patched = base.prop_patch(good_patch)
+        self.assertFalse(patched.prop_has(1))
+        self.assertEqual(patched.prop_get(2).as_int64(), 2)
+        self.assertEqual(patched.prop_get(3).as_int64(), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

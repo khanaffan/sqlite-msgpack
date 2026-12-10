@@ -106,6 +106,34 @@ export class Blob {
     return r.rc === M.RC_OK ? new Blob(r.out) : this;
   }
 
+  // ── integer-keyed property bags ───────────────────────────────────
+  static propObject(entries: Iterable<[number | bigint, Value]>): Blob {
+    const out = M.propObject(entries);
+    return out !== null ? new Blob(out) : new Blob();
+  }
+  propGet(key: number | bigint): Value {
+    return M.propGet(this._data, this._data.length, key);
+  }
+  propHas(key: number | bigint): boolean {
+    return M.propHas(this._data, this._data.length, key);
+  }
+  propSet(key: number | bigint, val: Value): Blob {
+    const out = M.propSetMany(this._data, this._data.length, [[key, val]]);
+    return out !== null ? new Blob(out) : this;
+  }
+  propSetMany(entries: Iterable<[number | bigint, Value]>): Blob {
+    const out = M.propSetMany(this._data, this._data.length, entries);
+    return out !== null ? new Blob(out) : this;
+  }
+  propRemove(...keys: (number | bigint)[]): Blob {
+    const out = M.propRemove(this._data, this._data.length, keys);
+    return out !== null ? new Blob(out) : this;
+  }
+  propPatch(patch: Blob): Blob {
+    const out = M.propPatch(this._data, this._data.length, patch._data, patch._data.length);
+    return out !== null ? new Blob(out) : this;
+  }
+
   // ── JSON conversion ───────────────────────────────────────────────
   toJson(): string {
     if (this._data.length === 0) return "null";

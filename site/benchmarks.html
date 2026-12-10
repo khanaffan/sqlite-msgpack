@@ -45,6 +45,7 @@
         <ul class="sidenav__list">
           <li><a href="#performance">Performance</a></li>
           <li><a href="#size">Serialised size</a></li>
+          <li><a href="#propbag">Property bags</a></li>
         </ul>
       </nav>
     </aside>
@@ -58,9 +59,9 @@
       <div class="note">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>
         <div>
-          <p>Nanoseconds per operation — lower is better.</p>
+          <p>Nanoseconds per operation — lower is better (Release build, median of 3 rounds).</p>
           <p><code>json/mp</code> and <code>jsonb/mp</code>: ratio relative to msgpack (&gt;1 means msgpack is faster).</p>
-          <p>Platform: macOS · SQLite 3.53.1</p>
+          <p>Platform: macOS · SQLite 3.55.0</p>
         </div>
       </div>
       <div class="table-wrap">
@@ -76,20 +77,26 @@
             </tr>
           </thead>
           <tbody>
-            <tr><td>map build (4 fields)</td><td>408.3</td><td>1168.3</td><td>1408.8</td><td>2.86x</td><td>3.45x</td></tr>
-            <tr><td>array build (8 integers)</td><td>328.9</td><td>584.9</td><td>757.7</td><td>1.78x</td><td>2.30x</td></tr>
-            <tr><td>nested build (map + array)</td><td>782.8</td><td>647.6</td><td>1218.1</td><td>0.83x</td><td>1.56x</td></tr>
-            <tr><td>extract text field ($.name)</td><td>573.9</td><td>944.6</td><td>649.3</td><td>1.65x</td><td>1.13x</td></tr>
-            <tr><td>extract numeric field ($.score)</td><td>577.2</td><td>1016.6</td><td>767.3</td><td>1.76x</td><td>1.33x</td></tr>
-            <tr><td>type check ($.name)</td><td>549.6</td><td>914.2</td><td>n/a</td><td>1.66x</td><td>n/a</td></tr>
-            <tr><td>set field ($.extra = 42)</td><td>818.7</td><td>1590.7</td><td>950.1</td><td>1.94x</td><td>1.16x</td></tr>
-            <tr><td>remove field ($.active)</td><td>865.6</td><td>1218.0</td><td>719.8</td><td>1.41x</td><td>0.83x</td></tr>
-            <tr><td>group_array (1 000 rows)</td><td>88231.7</td><td>127026.7</td><td>142550.0</td><td>1.44x</td><td>1.62x</td></tr>
-            <tr><td>group_object (1 000 rows)</td><td>130031.7</td><td>184090.0</td><td>215260.0</td><td>1.42x</td><td>1.66x</td></tr>
-            <tr><td>each — iterate 4-field map</td><td>2986.1</td><td>1172.6</td><td>1004.0</td><td>0.39x</td><td>0.34x</td></tr>
-            <tr><td>valid check</td><td>536.4</td><td>812.3</td><td>n/a</td><td>1.51x</td><td>n/a</td></tr>
-            <tr><td>from_json (parse JSON text → blob)</td><td>1000.6</td><td>n/a</td><td>n/a</td><td>n/a</td><td>n/a</td></tr>
-            <tr><td>to_json (serialise blob → JSON text)</td><td>1588.2</td><td>n/a</td><td>n/a</td><td>n/a</td><td>n/a</td></tr>
+            <tr><td>map build (4 fields)</td><td>134.6</td><td>192.6</td><td>243.9</td><td>1.43x</td><td>1.81x</td></tr>
+            <tr><td>array build (8 integers)</td><td>101.0</td><td>158.1</td><td>194.7</td><td>1.57x</td><td>1.93x</td></tr>
+            <tr><td>nested build (map + array)</td><td>233.9</td><td>160.3</td><td>314.2</td><td>0.69x</td><td>1.34x</td></tr>
+            <tr><td>extract text field ($.name)</td><td>122.4</td><td>222.6</td><td>128.9</td><td>1.82x</td><td>1.05x</td></tr>
+            <tr><td>extract numeric field ($.score)</td><td>114.7</td><td>227.3</td><td>130.3</td><td>1.98x</td><td>1.14x</td></tr>
+            <tr><td>multi-extract (4 fields)</td><td>195.6</td><td>288.3</td><td>220.9</td><td>1.47x</td><td>1.13x</td></tr>
+            <tr><td>type check ($.name)</td><td>113.1</td><td>220.8</td><td>121.5</td><td>1.95x</td><td>1.07x</td></tr>
+            <tr><td>set field ($.extra = 42)</td><td>195.0</td><td>333.3</td><td>168.1</td><td>1.71x</td><td>0.86x</td></tr>
+            <tr><td>batch set (4 fields)</td><td>230.2</td><td>527.9</td><td>335.3</td><td>2.29x</td><td>1.46x</td></tr>
+            <tr><td>remove field ($.active)</td><td>186.1</td><td>272.8</td><td>137.7</td><td>1.47x</td><td>0.74x</td></tr>
+            <tr><td>merge patch (3 ops)</td><td>233.1</td><td>439.5</td><td>204.8</td><td>1.89x</td><td>0.88x</td></tr>
+            <tr><td>group_array (1 000 rows)</td><td>19905.0</td><td>21895.0</td><td>27430.0</td><td>1.10x</td><td>1.38x</td></tr>
+            <tr><td>group_object (1 000 rows)</td><td>32480.0</td><td>33865.0</td><td>45300.0</td><td>1.04x</td><td>1.39x</td></tr>
+            <tr><td>each — iterate 4-field map</td><td>813.2</td><td>263.6</td><td>206.4</td><td>0.32x</td><td>0.25x</td></tr>
+            <tr><td>valid check</td><td>108.2</td><td>201.8</td><td>101.1</td><td>1.86x</td><td>0.93x</td></tr>
+            <tr><td>from_json (JSON → binary)</td><td>244.0</td><td>n/a</td><td>215.4</td><td>n/a</td><td>0.88x</td></tr>
+            <tr><td>to_json (binary → JSON)</td><td>275.6</td><td>n/a</td><td>164.9</td><td>n/a</td><td>0.60x</td></tr>
+            <tr><td>from_json ~4 KB str (no escapes)</td><td>525.5</td><td>n/a</td><td>1141.2</td><td>n/a</td><td>2.17x</td></tr>
+            <tr><td>to_json ~4 KB str (no escapes)</td><td>485.1</td><td>n/a</td><td>345.0</td><td>n/a</td><td>0.71x</td></tr>
+            <tr><td>to_json ~4 KB str (all escapes)</td><td>7737.5</td><td>n/a</td><td>470.9</td><td>n/a</td><td>0.06x</td></tr>
           </tbody>
         </table>
       </div>
@@ -99,7 +106,7 @@
       <p>Byte sizes for identical logical data encoded as msgpack, JSON (text), and SQLite JSONB (binary). <code>mp/json %</code> and <code>mp/jsonb %</code> show msgpack size as a percentage of the other format — below 100 % means msgpack is more compact.</p>
       <div class="note">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>
-        <div><p>Platform: macOS · SQLite 3.53.1</p></div>
+        <div><p>Platform: macOS · SQLite 3.55.0</p></div>
       </div>
       <div class="table-wrap">
         <table class="table">
@@ -143,6 +150,10 @@
         </table>
       </div>
       <figure style="margin:1.5em 0;"><img src="assets/img/size_comparison.png" alt="Serialised-size comparison" loading="lazy" style="border:1px solid var(--c-border); border-radius:10px;"><figcaption style="color:var(--c-text-soft); font-size:0.9rem; margin-top:8px; text-align:center;">Serialised-size comparison</figcaption></figure>
+
+      <h2 id="propbag">Property-bag benchmarks</h2>
+      <p>Integer-keyed property bags (<code>msgpack_prop_*</code>) and single-pass <code>msgpack_props</code> virtual tables compared against repeated scalar extraction and SQLite JSONB (5,000 rows per table, Release build, macOS · SQLite 3.55.0).</p>
+      <figure style="margin:1.5em 0;"><img src="assets/img/propbag_bench.png" alt="Integer-keyed property-bag and msgpack_props benchmarks" loading="lazy" style="border:1px solid var(--c-border); border-radius:10px;"><figcaption style="color:var(--c-text-soft); font-size:0.9rem; margin-top:8px; text-align:center;">Integer-keyed property bags &amp; msgpack_props — latency &amp; size vs JSONB</figcaption></figure>
     </article>
   </main>
 

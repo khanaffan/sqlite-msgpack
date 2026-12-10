@@ -76,6 +76,19 @@ type vectorsT struct {
 		Recursive bool      `json:"recursive"`
 		Rows      []iterRow `json:"rows"`
 	} `json:"iterate"`
+	PropBag []struct {
+		Op       string              `json:"op"`
+		Entries  [][]json.RawMessage `json:"entries"`
+		Edits    [][]json.RawMessage `json:"edits"`
+		BaseHex  string              `json:"base_hex"`
+		Key      string              `json:"key"`
+		Has      bool                `json:"has"`
+		Type     string              `json:"type"`
+		ValueHex string              `json:"value_hex"`
+		Keys     []string            `json:"keys"`
+		PatchHex string              `json:"patch_hex"`
+		Hex      string              `json:"hex"`
+	} `json:"propbag"`
 }
 
 func loadVectors(t *testing.T) vectorsT {
@@ -267,6 +280,74 @@ func TestIterate(t *testing.T) {
 			if exp.Key != nil && (got.Key != *exp.Key || got.Index != *exp.Index) {
 				t.Errorf("iterate row %d key/index: got %q/%d want %q/%d", i, got.Key, got.Index, *exp.Key, *exp.Index)
 			}
+		}
+	}
+}
+
+func parsePropEntries(t *testing.T, raw [][]json.RawMessage) []mb.PropEntry {
+	t.Helper()
+	out := make([]mb.PropEntry, 0, len(raw))
+	for _, pair := range raw {
+		if len(pair) != 2 {
+			t.Fatalf("expected [key, spec] pair, got %d items", len(pair))
+		}
+		var keyStr string
+		if err := json.Unmarshal(pair[0], &keyStr); err != nil {
+			t.Fatalf("parse prop key: %v", err)
+		}
+		var spec specT
+		if err := json.Unmarshal(pair[1], &spec); err != nil {
+			t.Fatalf("parse prop spec: %v", err)
+		}
+		out = append(out, mb.PropEntry{Key: parseI64(keyStr), Value: buildValue(spec)})
+	}
+	return out
+}
+
+func TestPropBag(t *testing.T) {
+	for i, c := range loadVectors(t).PropBag {
+		switch c.Op {
+		case "prop_object":
+			entries := parsePropEntries(t, c.Entries)
+			if got := mb.PropObject(entries).Hex(); got != c.Hex {
+				t.Errorf("propbag[%d] prop_object: got %s want %s", i, got, c.Hex)
+			}
+		case "prop_get_has":
+			base := mb.NewBlob(mustHex(c.BaseHex))
+			key := parseI64(c.Key)
+			if got := base.PropHas(key); got != c.Has {
+				t.Errorf("propbag[%d] prop_has(%d): got %v want %v", i, key, got, c.Has)
+			}
+			v := base.PropGet(key)
+			if got := v.Type().String(); got != c.Type {
+				t.Errorf("propbag[%d] prop_get(%d) type: got %s want %s", i, key, got, c.Type)
+			}
+			if got := mb.Quote(v).Hex(); got != c.ValueHex {
+				t.Errorf("propbag[%d] prop_get(%d) hex: got %s want %s", i, key, got, c.ValueHex)
+			}
+		case "prop_set":
+			base := mb.NewBlob(mustHex(c.BaseHex))
+			edits := parsePropEntries(t, c.Edits)
+			if got := base.PropSetMany(edits).Hex(); got != c.Hex {
+				t.Errorf("propbag[%d] prop_set: got %s want %s", i, got, c.Hex)
+			}
+		case "prop_remove":
+			base := mb.NewBlob(mustHex(c.BaseHex))
+			keys := make([]int64, len(c.Keys))
+			for j, ks := range c.Keys {
+				keys[j] = parseI64(ks)
+			}
+			if got := base.PropRemove(keys...).Hex(); got != c.Hex {
+				t.Errorf("propbag[%d] prop_remove: got %s want %s", i, got, c.Hex)
+			}
+		case "prop_patch":
+			base := mb.NewBlob(mustHex(c.BaseHex))
+			patch := mb.NewBlob(mustHex(c.PatchHex))
+			if got := base.PropPatch(patch).Hex(); got != c.Hex {
+				t.Errorf("propbag[%d] prop_patch: got %s want %s", i, got, c.Hex)
+			}
+		default:
+			t.Fatalf("propbag[%d]: unknown op %s", i, c.Op)
 		}
 	}
 }

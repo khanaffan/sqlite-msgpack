@@ -64,12 +64,12 @@ if not rows:
     sys.exit("ERROR: No data rows found in size table")
 
 # ---------------------------------------------------------------------------
-# Split into two panels
-#   Panel A – scalars and small containers (mp <= 32 B)
-#   Panel B – complex / large payloads    (mp >  32 B)
+# Split into two panels:
+#   Panel A – Scalars & small containers (mp <= 34 B)
+#   Panel B – Structured records & arrays (mp > 34 B)
 # ---------------------------------------------------------------------------
-panel_a = [(l, mp, js, jb) for l, mp, js, jb in rows if mp <= 32]
-panel_b = [(l, mp, js, jb) for l, mp, js, jb in rows if mp  > 32]
+panel_a = [(l, mp, js, jb) for l, mp, js, jb in rows if mp <= 34]
+panel_b = [(l, mp, js, jb) for l, mp, js, jb in rows if mp  > 34]
 
 # ---------------------------------------------------------------------------
 # Plot
@@ -80,45 +80,67 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 import numpy as np
 
-C_MP    = "#2563EB"   # blue
-C_JSON  = "#D97706"   # amber
-C_JSONB = "#059669"   # green
-ALPHA   = 0.88
+# Palette matching docs/repo.png & site/assets/img/logo.svg
+C_MP    = "#0b6bcb"   # signature blue
+C_JSON  = "#e67700"   # warm amber
+C_JSONB = "#0f766e"   # deep teal
+C_TEXT  = "#0f172a"
+C_MUTED = "#475569"
+C_GRID  = "#e2e8f0"
+C_WIN   = "#047857"
 BAR_H   = 0.25
 
+plt.rcParams.update({
+    "font.family": "sans-serif",
+    "font.sans-serif": ["DejaVu Sans", "Helvetica", "Arial"],
+    "axes.edgecolor": "#cbd5e1",
+    "axes.linewidth": 0.8,
+})
+
 def draw_panel(ax, panel_rows, title):
-    labels = [r[0] for r in panel_rows]
-    mps    = [r[1] for r in panel_rows]
-    jss    = [r[2] if r[2] is not None else 0 for r in panel_rows]
-    jbs    = [r[3] if r[3] is not None else 0 for r in panel_rows]
-    jbs_raw= [r[3] for r in panel_rows]
+    labels  = [r[0] for r in panel_rows]
+    mps     = [r[1] for r in panel_rows]
+    jss     = [r[2] if r[2] is not None else 0 for r in panel_rows]
+    jbs     = [r[3] if r[3] is not None else 0 for r in panel_rows]
+    jbs_raw = [r[3] for r in panel_rows]
 
-    n  = len(labels)
-    y  = np.arange(n)
-    xmax = max(mps + [v for v in jss + jbs if v > 0]) * 1.3
+    n = len(labels)
+    y = np.arange(n)
+    xmax = max(mps + [v for v in jss + jbs if v > 0]) * 1.38
+    pad = xmax * 0.014
 
-    ax.barh(y + BAR_H, mps, BAR_H, color=C_MP,    alpha=ALPHA, label="msgpack")
-    ax.barh(y,         jss, BAR_H, color=C_JSON,  alpha=ALPHA, label="JSON text")
-    ax.barh(y - BAR_H, jbs, BAR_H, color=C_JSONB, alpha=ALPHA, label="JSONB binary")
+    ax.set_facecolor("#ffffff")
+    ax.grid(axis="x", linestyle="--", color=C_GRID, linewidth=0.8, zorder=0)
+    ax.set_axisbelow(True)
 
-    pad = xmax * 0.012
+    ax.barh(y - BAR_H, mps, BAR_H * 0.90, color=C_MP,    zorder=3)
+    ax.barh(y,         jss, BAR_H * 0.90, color=C_JSON,  zorder=3)
+    ax.barh(y + BAR_H, jbs, BAR_H * 0.90, color=C_JSONB, zorder=3)
+
     for i, (mp, js, jb_raw) in enumerate(zip(mps, jss, jbs_raw)):
-        ax.text(mp + pad, i + BAR_H, f"{mp} B", va="center", fontsize=7.5, color=C_MP)
+        note = ""
+        col = C_MP
+        if jb_raw and jb_raw > 0:
+            pct = (mp / jb_raw - 1.0) * 100.0
+            if pct <= -5:
+                note = f"  ({pct:.0f}% vs JSONB)"
+                col = C_WIN
+            elif pct >= 5:
+                note = f"  (+{pct:.0f}% vs JSONB)"
+        ax.text(mp + pad, i - BAR_H, f"{mp} B{note}", va="center",
+                fontsize=7.6, fontweight="bold", color=col)
         if js:
-            ax.text(js + pad, i,        f"{js} B", va="center", fontsize=7.5, color=C_JSON)
+            ax.text(js + pad, i, f"{js} B", va="center", fontsize=7.2, color=C_JSON)
         if jb_raw is not None and jb_raw > 0:
-            ax.text(jb_raw + pad, i - BAR_H, f"{jb_raw} B", va="center",
-                    fontsize=7.5, color=C_JSONB)
-        else:
-            ax.text(pad, i - BAR_H, "n/a", va="center",
-                    fontsize=7, color=C_JSONB, style="italic")
+            ax.text(jb_raw + pad, i + BAR_H, f"{jb_raw} B", va="center",
+                    fontsize=7.2, color=C_JSONB)
 
     ax.set_yticks(y)
-    ax.set_yticklabels(labels, fontsize=8.5)
+    ax.set_yticklabels(labels, fontsize=8.4, fontweight="semibold", color=C_TEXT)
     ax.invert_yaxis()
-    ax.set_xlabel("bytes (lower = more compact)", fontsize=9)
-    ax.set_title(title, fontsize=10, fontweight="bold", pad=6)
-    ax.tick_params(axis="x", labelsize=8)
+    ax.set_xlabel("bytes (lower is more compact)", fontsize=8.5, color=C_MUTED, labelpad=5)
+    ax.set_title(title, fontsize=10.5, fontweight="bold", color=C_TEXT, pad=8, loc="left")
+    ax.tick_params(axis="x", labelsize=8, colors=C_MUTED)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.set_xlim(left=0, right=xmax)
@@ -126,30 +148,32 @@ def draw_panel(ax, panel_rows, title):
 n_a, n_b = len(panel_a), max(len(panel_b), 1)
 fig, axes = plt.subplots(
     2, 1,
-    figsize=(11, (n_a + n_b) * 0.52 + 3.0),
-    gridspec_kw={"height_ratios": [n_a, n_b]},
+    figsize=(11.5, (n_a + n_b) * 0.44 + 2.4),
+    dpi=180,
+    gridspec_kw={"height_ratios": [n_a, n_b], "hspace": 0.28},
 )
+fig.patch.set_facecolor("#ffffff")
 
-draw_panel(axes[0], panel_a, "Scalars & small containers  (bytes, lower = more compact)")
+draw_panel(axes[0], panel_a, "Scalars & Small Containers  (bytes — lower is more compact)")
 
 if panel_b:
-    draw_panel(axes[1], panel_b, "Complex & large payloads  (bytes, lower = more compact)")
+    draw_panel(axes[1], panel_b, "Structured Records & Arrays  (bytes — lower is more compact)")
 else:
     axes[1].set_visible(False)
 
 legend_handles = [
-    mpatches.Patch(color=C_MP,    alpha=ALPHA, label="msgpack"),
-    mpatches.Patch(color=C_JSON,  alpha=ALPHA, label="JSON text"),
-    mpatches.Patch(color=C_JSONB, alpha=ALPHA, label="JSONB binary"),
+    mpatches.Patch(color=C_MP,    label="msgpack"),
+    mpatches.Patch(color=C_JSON,  label="JSON text"),
+    mpatches.Patch(color=C_JSONB, label="JSONB binary"),
 ]
 fig.legend(handles=legend_handles, loc="upper right",
-           fontsize=9, framealpha=0.9, ncol=3,
-           bbox_to_anchor=(0.99, 1.00))
+           fontsize=9, frameon=True, facecolor="#f8fafc", edgecolor="#e2e8f0",
+           ncol=3, bbox_to_anchor=(0.985, 0.985))
 
 fig.suptitle(f"Serialised-size comparison — {platform}",
-             fontsize=12, fontweight="bold", y=1.01)
+             fontsize=13, fontweight="bold", color=C_TEXT, x=0.04, ha="left", y=0.982)
 
-plt.tight_layout(rect=[0, 0, 1, 0.99])
+fig.subplots_adjust(top=0.94, bottom=0.04, left=0.26, right=0.97)
 out_path.parent.mkdir(parents=True, exist_ok=True)
-fig.savefig(out_path, dpi=150, bbox_inches="tight")
+fig.savefig(out_path, dpi=180, bbox_inches="tight", facecolor="#ffffff")
 print(f"Saved: {out_path}")

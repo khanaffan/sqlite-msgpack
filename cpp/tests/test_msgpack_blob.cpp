@@ -1474,6 +1474,98 @@ static void test_builder_buffer_reuse() {
     }
 }
 
+/* ── Integer-keyed property bags ──────────────────────────────────── */
+
+static void test_propbag() {
+    std::printf("== propbag ==\n");
+
+    /* prop_object + prop_get + prop_has */
+    {
+        msgpack::Blob b = msgpack::Blob::prop_object({
+            {0, msgpack::Value::integer(100)},
+            {1, msgpack::Value::string("hello")},
+            {200, msgpack::Value::nil()},
+            {70000, msgpack::Value::boolean(true)},
+            {4294967296LL, msgpack::Value::real(3.5)}
+        });
+        CHECK(b.valid(), "prop_object valid");
+        CHECK(b.prop_has(0), "prop_has 0");
+        CHECK(b.prop_has(200), "prop_has explicit nil");
+        CHECK(!b.prop_has(999), "prop_has absent");
+        CHECK(!b.prop_has(-1), "prop_has negative");
+        CHECK(b.prop_get(0).as_int64() == 100, "prop_get 0");
+        CHECK(b.prop_get(1).as_string() == "hello", "prop_get 1");
+        CHECK(b.prop_get(200).is_nil(), "prop_get explicit nil");
+        CHECK(b.prop_get(70000).as_bool() == true, "prop_get 70000");
+        CHECK(b.prop_get(4294967296LL).as_double() == 3.5, "prop_get u64");
+        CHECK(b.prop_get(999).is_nil(), "prop_get absent");
+    }
+
+    /* prop_object rejects negative and duplicate keys */
+    {
+        CHECK(msgpack::Blob::prop_object({{-1, msgpack::Value::integer(1)}}).empty(),
+              "prop_object neg key");
+        CHECK(msgpack::Blob::prop_object({{5, msgpack::Value::integer(1)},
+                                          {5, msgpack::Value::integer(2)}}).empty(),
+              "prop_object dup key");
+    }
+
+    /* prop_set: single, batch, explicit nil */
+    {
+        msgpack::Blob b = msgpack::Blob::prop_object({{1, msgpack::Value::integer(10)}});
+        msgpack::Blob b2 = b.prop_set({{1, msgpack::Value::integer(20)},
+                                       {2, msgpack::Value::nil()},
+                                       {3, msgpack::Value::string("c")}});
+        CHECK(b2.prop_get(1).as_int64() == 20, "prop_set overwrite");
+        CHECK(b2.prop_has(2) && b2.prop_get(2).is_nil(), "prop_set explicit nil");
+        CHECK(b2.prop_get(3).as_string() == "c", "prop_set insert");
+
+        /* Duplicate edit key returns unchanged */
+        msgpack::Blob b3 = b2.prop_set({{1, msgpack::Value::integer(1)},
+                                        {1, msgpack::Value::integer(2)}});
+        CHECK(b3.size() == b2.size() && b3.prop_get(1).as_int64() == 20, "prop_set dup unchanged");
+    }
+
+    /* prop_remove */
+    {
+        msgpack::Blob b = msgpack::Blob::prop_object({
+            {1, msgpack::Value::integer(1)},
+            {2, msgpack::Value::integer(2)},
+            {3, msgpack::Value::integer(3)}
+        });
+        msgpack::Blob b2 = b.prop_remove({2, 99});
+        CHECK(b2.prop_has(1) && !b2.prop_has(2) && b2.prop_has(3), "prop_remove batch");
+    }
+
+    /* prop_patch: overwrite, insert, delete via nil */
+    {
+        msgpack::Blob b = msgpack::Blob::prop_object({
+            {1, msgpack::Value::integer(10)},
+            {2, msgpack::Value::integer(20)}
+        });
+        msgpack::Blob p = msgpack::Blob::prop_object({
+            {1, msgpack::Value::integer(99)},
+            {2, msgpack::Value::nil()},
+            {3, msgpack::Value::string("new")}
+        });
+        msgpack::Blob b2 = b.prop_patch(p);
+        CHECK(b2.prop_get(1).as_int64() == 99, "prop_patch overwrite");
+        CHECK(!b2.prop_has(2), "prop_patch nil deletes");
+        CHECK(b2.prop_get(3).as_string() == "new", "prop_patch insert");
+    }
+
+    /* Mixed string + int keys & non-canonical int32 key */
+    {
+        msgpack::Builder mb;
+        mb.map_header(2).string("k").integer(7).int32(5).string("five");
+        msgpack::Blob b = mb.build();
+        CHECK(b.prop_has(5) && b.prop_get(5).as_string() == "five", "non-canonical key read");
+        msgpack::Blob b2 = b.prop_set(5, msgpack::Value::string("FIVE"));
+        CHECK(b2.prop_get(5).as_string() == "FIVE", "mixed map set int key");
+        CHECK(b2.extract("$.k").as_int64() == 7, "mixed map preserves string key");
+    }
+}
+
 /* ── main ─────────────────────────────────────────────────────────── */
 
 int main() {
@@ -1508,6 +1600,7 @@ int main() {
     test_unsigned_integer_value_and_builder();
     test_value_as_float();
     test_builder_buffer_reuse();
+    test_propbag();
 
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
