@@ -417,6 +417,76 @@ static u8 *mpBufFinish(MpBuf *p, u32 *pnOut){
   return result;
 }
 
+/* Emit a finished MpBuf as a BLOB result without extra malloc for small buffers */
+static void mpReturnBuf(sqlite3_context *ctx, MpBuf *p){
+  if( p->bErr ){
+    mpBufReset(p);
+    return;
+  }
+  if( p->aBuf == p->aSpace ){
+    sqlite3_result_blob(ctx, p->aSpace, (int)p->nUsed, SQLITE_TRANSIENT);
+    p->nUsed = 0;
+  } else {
+    u8 *res = p->aBuf;
+    u32 n   = p->nUsed;
+    p->aBuf   = p->aSpace;
+    p->nAlloc = MPBUF_INITSIZE;
+    p->nUsed  = 0;
+    sqlite3_result_blob(ctx, res, (int)n, sqlite3_free);
+  }
+}
+
+/* Emit a finished MpBuf as a TEXT result (NUL-terminated when heap-transferred) */
+static void mpReturnTextBuf(sqlite3_context *ctx, MpBuf *p){
+  if( p->bErr ){
+    mpBufReset(p);
+    return;
+  }
+  if( p->aBuf == p->aSpace ){
+    sqlite3_result_text(ctx, (const char*)p->aSpace, (int)p->nUsed, SQLITE_TRANSIENT);
+    p->nUsed = 0;
+  } else {
+    u32 n = p->nUsed;
+    mpBufAppend1(p, 0);
+    if( p->bErr ){ mpBufReset(p); return; }
+    u8 *res = p->aBuf;
+    p->aBuf   = p->aSpace;
+    p->nAlloc = MPBUF_INITSIZE;
+    p->nUsed  = 0;
+    sqlite3_result_text(ctx, (char*)res, (int)n, sqlite3_free);
+  }
+}
+
+/* Fast decimal formatting into MpBuf (avoids sqlite3_snprintf + strlen) */
+static void mpBufAppendU64(MpBuf *p, u64 v){
+  u8 tmp[24];
+  u32 pos = sizeof(tmp);
+  do {
+    tmp[--pos] = (u8)('0' + (v % 10));
+    v /= 10;
+  } while( v );
+  mpBufAppend(p, tmp + pos, (u32)(sizeof(tmp) - pos));
+}
+
+static void mpBufAppendI64(MpBuf *p, i64 v){
+  u8 tmp[24];
+  u32 pos = sizeof(tmp);
+  u64 uv;
+  int neg = 0;
+  if( v < 0 ){
+    neg = 1;
+    uv = (u64)(-(v + 1)) + 1ULL;
+  } else {
+    uv = (u64)v;
+  }
+  do {
+    tmp[--pos] = (u8)('0' + (uv % 10));
+    uv /= 10;
+  } while( uv );
+  if( neg ) tmp[--pos] = '-';
+  mpBufAppend(p, tmp + pos, (u32)(sizeof(tmp) - pos));
+}
+
 /*
 ** ============================================================
 ** Encode a single SQL value into p as msgpack
@@ -1547,12 +1617,10 @@ static void msgpackEditFunc(
           mpBufInit(&outBuf, ctx);
           rc = mpEditMapBatch(&outBuf, a, n, edits, nEdit, aH, hsize-1);
           if( rc==SQLITE_OK && !outBuf.bErr ){
-            u32 nOut; u8 *outData = mpBufFinish(&outBuf, &nOut);
             if( heapEdits ) sqlite3_free(edits);
             if( heapHash ) sqlite3_free(aH);
             mpBufReset(&valStore);
-            if( !outData ) return;   /* OOM: error already set */
-            sqlite3_result_blob(ctx, outData, (int)nOut, sqlite3_free);
+            mpReturnBuf(ctx, &outBuf);
             return;
           }
           mpBufReset(&outBuf);       /* fall through to generic path */
@@ -1567,6 +1635,19 @@ static void msgpackEditFunc(
       if( heapEdits ) sqlite3_free(edits);
       if( heapHash ) sqlite3_free(aH);
     }
+  }
+
+  /* Fast path: single edit reads directly from (a, n) with zero intermediate copy */
+  if( argc == 3 ){
+    const char *zPath = (const char*)sqlite3_value_text(argv[1]);
+    MpBuf valBuf; mpBufInit(&valBuf, ctx);
+    mpEncodeSqlValue(&valBuf, argv[2]);
+    if( valBuf.bErr ){ mpBufReset(&valBuf); return; }
+    MpBuf outBuf; mpBufInit(&outBuf, ctx);
+    mpApplyEdit(&outBuf, a, n, zPath, valBuf.aBuf, valBuf.nUsed, mode);
+    mpBufReset(&valBuf);
+    mpReturnBuf(ctx, &outBuf);
+    return;
   }
 
   /* Chain edits; cur starts as a copy of the input blob */
@@ -1653,11 +1734,9 @@ static void msgpackRemoveFunc(
         mpBufInit(&outBuf, ctx);
         rc = mpRemoveMapBatch(&outBuf, a, n, keys, aH, hsize-1);
         if( rc==SQLITE_OK && !outBuf.bErr ){
-          u32 nOut; u8 *outData = mpBufFinish(&outBuf, &nOut);
           if( heapKeys ) sqlite3_free(keys);
           if( heapHash ) sqlite3_free(aH);
-          if( !outData ) return;   /* OOM: error already set */
-          sqlite3_result_blob(ctx, outData, (int)nOut, sqlite3_free);
+          mpReturnBuf(ctx, &outBuf);
           return;
         }
         mpBufReset(&outBuf);       /* fall through to generic path */
@@ -1665,6 +1744,15 @@ static void msgpackRemoveFunc(
       if( heapKeys ) sqlite3_free(keys);
       if( heapHash ) sqlite3_free(aH);
     }
+  }
+
+  /* Fast path: single removal reads directly from (a, n) with zero intermediate copy */
+  if( argc == 2 ){
+    const char *zPath = (const char*)sqlite3_value_text(argv[1]);
+    MpBuf outBuf; mpBufInit(&outBuf, ctx);
+    mpApplyEdit(&outBuf, a, n, zPath, 0, 0, MP_EDIT_REMOVE);
+    mpReturnBuf(ctx, &outBuf);
+    return;
   }
 
   u8 *cur=(u8*)sqlite3_malloc(n>0?n:1);
@@ -2007,8 +2095,7 @@ static void msgpackPatchFunc(
   MpBuf out; mpBufInit(&out,ctx);
   int rc=mpMergePatch(&out, a,n,0, p,np,0, 0);
   if(rc==SQLITE_OK){
-    u32 nOut; u8 *res=mpBufFinish(&out,&nOut);
-    if(res) sqlite3_result_blob(ctx,res,(int)nOut,sqlite3_free);
+    mpReturnBuf(ctx, &out);
   } else {
     mpBufReset(&out);
     sqlite3_result_error(ctx,"msgpack_patch error",-1);
@@ -2037,8 +2124,7 @@ static void msgpackStripNullsFunc(
   MpBuf out; mpBufInit(&out,ctx);
   int rc=mpStripNulls(&out, a,n,0, 0);
   if(rc==SQLITE_OK){
-    u32 nOut; u8 *res=mpBufFinish(&out,&nOut);
-    if(res) sqlite3_result_blob(ctx,res,(int)nOut,sqlite3_free);
+    mpReturnBuf(ctx, &out);
   } else if(rc==SQLITE_NOMEM){
     mpBufReset(&out);
     sqlite3_result_error_nomem(ctx);
@@ -2086,14 +2172,11 @@ static void msgpackArrayFunc(
   sqlite3_value **argv
 ){
   MpBuf buf;
-  u8 *result;
-  u32 nResult;
   int i;
   mpBufInit(&buf, ctx);
   mpEncodeArrayHeader(&buf, (u32)argc);
   for( i=0; i<argc; i++ ) mpEncodeSqlValue(&buf, argv[i]);
-  result = mpBufFinish(&buf, &nResult);
-  if( result ) sqlite3_result_blob(ctx, result, (int)nResult, sqlite3_free);
+  mpReturnBuf(ctx, &buf);
 }
 
 /*
@@ -2107,8 +2190,6 @@ static void msgpackObjectFunc(
   sqlite3_value **argv
 ){
   MpBuf buf;
-  u8 *result;
-  u32 nResult;
   int i;
   if( argc % 2 != 0 ){
     sqlite3_result_error(ctx,
@@ -2118,8 +2199,7 @@ static void msgpackObjectFunc(
   mpBufInit(&buf, ctx);
   mpEncodeMapHeader(&buf, (u32)(argc/2));
   for( i=0; i<argc; i++ ) mpEncodeSqlValue(&buf, argv[i]);
-  result = mpBufFinish(&buf, &nResult);
-  if( result ) sqlite3_result_blob(ctx, result, (int)nResult, sqlite3_free);
+  mpReturnBuf(ctx, &buf);
 }
 
 /*
@@ -2384,8 +2464,7 @@ static void mpExtractMulti(sqlite3_context *ctx, int argc, sqlite3_value **argv,
                 if( aFound[r] ) mpBufAppend(&buf, a+aStart[r], aEnd[r]-aStart[r]);
                 else            mpBufAppend1(&buf, MP_NIL);
               }
-              result = mpBufFinish(&buf, &nOut);
-              if( result ) sqlite3_result_blob(ctx, result, (int)nOut, sqlite3_free);
+              mpReturnBuf(ctx, &buf);
             }
           }
           sqlite3_free(aStart); sqlite3_free(aEnd); sqlite3_free(aFound);
@@ -2402,8 +2481,7 @@ static void mpExtractMulti(sqlite3_context *ctx, int argc, sqlite3_value **argv,
             else
               mpBufAppend1(&buf, MP_NIL);
           }
-          result = mpBufFinish(&buf, &nOut);
-          if( result ) sqlite3_result_blob(ctx, result, (int)nOut, sqlite3_free);
+          mpReturnBuf(ctx, &buf);
         }
         sqlite3_free(paths);
         return;
@@ -2425,8 +2503,8 @@ static void mpExtractMulti(sqlite3_context *ctx, int argc, sqlite3_value **argv,
     else
       mpBufAppend1(&buf, MP_NIL);
   }
-  result = mpBufFinish(&buf, &nOut);
-  if( result ) sqlite3_result_blob(ctx, result, (int)nOut, sqlite3_free);
+  mpReturnBuf(ctx, &buf);
+  (void)result; (void)nOut;
 }
 
 /*
@@ -2598,15 +2676,10 @@ static void msgpackQuoteFunc(
   sqlite3_value **argv
 ){
   MpBuf buf;
-  u8 *result;
-  u32 nResult;
   (void)argc;
   mpBufInit(&buf, ctx);
   mpEncodeSqlValue(&buf, argv[0]);
-  result = mpBufFinish(&buf, &nResult);
-  if( result ){
-    sqlite3_result_blob(ctx, result, (int)nResult, sqlite3_free);
-  }
+  mpReturnBuf(ctx, &buf);
 }
 
 /*
@@ -2618,37 +2691,57 @@ static void msgpackQuoteFunc(
 /* Write a JSON-escaped string (with surrounding quotes) to out.
 ** Batches consecutive safe characters into a single mpBufAppend call. */
 static void mpJsonEscapeStr(MpBuf *out, const u8 *s, u32 len){
-  u32 j, start;
-  mpBufAppend1(out, '"');
-  start = 0;
-  j = 0;
-  while( j<len ){
-    u8 c;
-    /* SIMD: skip to the next byte that must be escaped. */
-    j += mpScanEsc(s+j, len-j);
-    if( j>=len ) break;
-    c = s[j];
-    /* Flush buffered safe characters */
-    if( j>start ) mpBufAppend(out, s+start, j-start);
-    if( c=='"' ){
-      u8 b[2]={'\\','"'}; mpBufAppend(out,b,2);
-    } else if( c=='\\' ){
-      u8 b[2]={'\\','\\'}; mpBufAppend(out,b,2);
-    } else if( c=='\n' ){
-      u8 b[2]={'\\','n'}; mpBufAppend(out,b,2);
-    } else if( c=='\r' ){
-      u8 b[2]={'\\','r'}; mpBufAppend(out,b,2);
-    } else if( c=='\t' ){
-      u8 b[2]={'\\','t'}; mpBufAppend(out,b,2);
-    } else {
-      char esc[8]; sqlite3_snprintf(8,esc,"\\u%04x",(int)c);
-      mpBufAppend(out,(const u8*)esc,6);
-    }
-    start = j+1;
-    j++;
+  static const char hex[] = "0123456789abcdef";
+  /* 0 = safe; 1 = \u00xx; otherwise the char after '\' */
+  static const u8 escTbl[256] = {
+    1,1,1,1,1,1,1,1, 1,'t','n',1,1,'r',1,1,
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    0,0,'"',0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,'\\',0,0,0
+  };
+  u32 j = 0;
+  /* Pre-grow at least len + 2 bytes in one shot to avoid repeated reallocs */
+  if( !out->bErr && len + 2 <= MP_MAX_OUTPUT - out->nUsed
+   && out->nUsed + len + 2 > out->nAlloc ){
+    if( !mpBufGrow(out, out->nUsed + len + 2) ) return;
   }
-  /* Flush remaining safe characters */
-  if( len>start ) mpBufAppend(out, s+start, len-start);
+  mpBufAppend1(out, '"');
+  while( j < len && !out->bErr ){
+    /* SIMD: skip to the next byte that must be escaped. */
+    u32 safe = mpScanEsc(s + j, len - j);
+    if( safe > 0 ){
+      mpBufAppend(out, s + j, safe);
+      j += safe;
+      if( j >= len ) break;
+    }
+    /* Batch consecutive escapable bytes into a stack buffer */
+    {
+      u8 ebuf[256];
+      u32 ei = 0;
+      while( j < len ){
+        u8 c = s[j];
+        u8 e = escTbl[c];
+        if( !e ) break;
+        if( ei + 6 > sizeof(ebuf) ){
+          mpBufAppend(out, ebuf, ei);
+          ei = 0;
+        }
+        if( e > 1 ){
+          ebuf[ei++] = '\\';
+          ebuf[ei++] = e;
+        } else {
+          ebuf[ei++] = '\\'; ebuf[ei++] = 'u';
+          ebuf[ei++] = '0';  ebuf[ei++] = '0';
+          ebuf[ei++] = (u8)hex[c >> 4];
+          ebuf[ei++] = (u8)hex[c & 0x0f];
+        }
+        j++;
+      }
+      if( ei > 0 ) mpBufAppend(out, ebuf, ei);
+    }
+  }
   mpBufAppend1(out, '"');
 }
 
@@ -2665,54 +2758,60 @@ static void mpJsonNewline(MpBuf *out, int depth, int indentW){
   }
 }
 
-/* Recursively convert msgpack element at offset i to JSON text in out */
-static void mpToJsonAt(
+/* Recursively convert msgpack element at offset i to JSON text in out.
+** Returns the byte offset immediately after the element (or n on truncation). */
+static u32 mpToJsonAt(
   MpBuf *out, const u8 *a, u32 n, u32 i,
   int pretty, int depth, int indentW
 ){
   u8 b;
   char s[32];
 
-  if( i>=n ){ mpBufAppend(out,(const u8*)"null",4); return; }
-  if( depth>MP_MAX_DEPTH ){ mpBufAppend(out,(const u8*)"null",4); return; }
+  if( i>=n ){ mpBufAppend(out,(const u8*)"null",4); return n; }
+  if( depth>MP_MAX_DEPTH ){
+    mpBufAppend(out,(const u8*)"null",4);
+    u32 next = mpSkipOne(a, n, i);
+    return next ? next : n;
+  }
   b = a[i];
 
-  /* nil */
-  if(b==MP_NIL)  { mpBufAppend(out,(const u8*)"null",4);  return; }
-  if(b==MP_FALSE){ mpBufAppend(out,(const u8*)"false",5); return; }
-  if(b==MP_TRUE) { mpBufAppend(out,(const u8*)"true",4);  return; }
+  /* nil / bool */
+  if(b==MP_NIL)  { mpBufAppend(out,(const u8*)"null",4);  return i+1; }
+  if(b==MP_FALSE){ mpBufAppend(out,(const u8*)"false",5); return i+1; }
+  if(b==MP_TRUE) { mpBufAppend(out,(const u8*)"true",4);  return i+1; }
   /* positive fixint */
-  if(b<=0x7f){ sqlite3_snprintf(32,s,"%d",(int)b); mpBufAppend(out,(const u8*)s,(u32)strlen(s)); return; }
+  if(b<=0x7f){ mpBufAppendU64(out, (u64)b); return i+1; }
   /* negative fixint */
-  if(b>=0xe0){ sqlite3_snprintf(32,s,"%d",(int)(signed char)b); mpBufAppend(out,(const u8*)s,(u32)strlen(s)); return; }
+  if(b>=0xe0){ mpBufAppendI64(out, (i64)(signed char)b); return i+1; }
 
   switch(b){
-    case MP_UINT8:  if(i+2>n) break; sqlite3_snprintf(32,s,"%u",(unsigned)a[i+1]);                    goto numout;
-    case MP_UINT16: if(i+3>n) break; sqlite3_snprintf(32,s,"%u",(unsigned)mpRead16(a+i+1));           goto numout;
-    case MP_UINT32: if(i+5>n) break; sqlite3_snprintf(32,s,"%u",(unsigned)mpRead32(a+i+1));           goto numout;
-    case MP_UINT64: if(i+9>n) break; sqlite3_snprintf(32,s,"%llu",(unsigned long long)mpRead64(a+i+1));goto numout;
-    case MP_INT8:   if(i+2>n) break; sqlite3_snprintf(32,s,"%d",(int)(signed char)a[i+1]);            goto numout;
-    case MP_INT16:  if(i+3>n) break; sqlite3_snprintf(32,s,"%d",(int)(short)mpRead16(a+i+1));         goto numout;
-    case MP_INT32:  if(i+5>n) break; sqlite3_snprintf(32,s,"%d",(int)mpRead32(a+i+1));                goto numout;
-    case MP_INT64:  if(i+9>n) break; sqlite3_snprintf(32,s,"%lld",(long long)mpRead64(a+i+1));        goto numout;
-    numout: mpBufAppend(out,(const u8*)s,(u32)strlen(s)); return;
+    case MP_UINT8:  if(i+2>n) break; mpBufAppendU64(out, (u64)a[i+1]);                    return i+2;
+    case MP_UINT16: if(i+3>n) break; mpBufAppendU64(out, (u64)mpRead16(a+i+1));           return i+3;
+    case MP_UINT32: if(i+5>n) break; mpBufAppendU64(out, (u64)mpRead32(a+i+1));           return i+5;
+    case MP_UINT64: if(i+9>n) break; mpBufAppendU64(out, mpRead64(a+i+1));                return i+9;
+    case MP_INT8:   if(i+2>n) break; mpBufAppendI64(out, (i64)(signed char)a[i+1]);       return i+2;
+    case MP_INT16:  if(i+3>n) break; mpBufAppendI64(out, (i64)(short)mpRead16(a+i+1));    return i+3;
+    case MP_INT32:  if(i+5>n) break; mpBufAppendI64(out, (i64)(int)mpRead32(a+i+1));      return i+5;
+    case MP_INT64:  if(i+9>n) break; mpBufAppendI64(out, (i64)mpRead64(a+i+1));           return i+9;
 
     case MP_FLOAT32: {
       if(i+5>n) break;
       u32 bits=mpRead32(a+i+1); float f; memcpy(&f,&bits,4);
-      if( !isfinite((double)f) ){ mpBufAppend(out,(const u8*)"null",4); return; }
+      if( !isfinite((double)f) ){ mpBufAppend(out,(const u8*)"null",4); return i+5; }
       sqlite3_snprintf(32,s,"%.7g",(double)f);
-      goto fltout;
+      mpBufAppend(out,(const u8*)s,(u32)strlen(s));
+      return i+5;
     }
     case MP_FLOAT64: {
       if(i+9>n) break;
       u64 bits=mpRead64(a+i+1); double d; memcpy(&d,&bits,8);
-      if( !isfinite(d) ){ mpBufAppend(out,(const u8*)"null",4); return; }
+      if( !isfinite(d) ){ mpBufAppend(out,(const u8*)"null",4); return i+9; }
       sqlite3_snprintf(32,s,"%.17g",d);
       /* ensure JSON-valid number has decimal point */
       if(!strchr(s,'.') && !strchr(s,'e') && !strchr(s,'E'))
         sqlite3_snprintf(32,s,"%.1f",d);
-      fltout: mpBufAppend(out,(const u8*)s,(u32)strlen(s)); return;
+      mpBufAppend(out,(const u8*)s,(u32)strlen(s));
+      return i+9;
     }
     default: break;
   }
@@ -2726,7 +2825,7 @@ static void mpToJsonAt(
     if( sOff ){
       if( sLen > n-sOff ) sLen = n-sOff;
       mpJsonEscapeStr(out, a+sOff, sLen);
-      return;
+      return sOff + sLen;
     }
   }
 
@@ -2755,7 +2854,7 @@ static void mpToJsonAt(
         if( hi > 0 ) mpBufAppend(out, hbuf, hi);
       }
       mpBufAppend1(out,'"');
-      return;
+      return bOff + bLen;
     }
   }
 
@@ -2769,15 +2868,13 @@ static void mpToJsonAt(
       mpBufAppend1(out,'[');
       for(j=0; j<count; j++){
         if( cur >= n ) break;
-        u32 next=mpSkipOne(a,n,cur);
         if(j>0) mpBufAppend1(out,',');
         if(pretty) mpJsonNewline(out,depth+1,indentW);
-        mpToJsonAt(out,a,n,cur,pretty,depth+1,indentW);
-        cur=next?next:n;
+        cur = mpToJsonAt(out,a,n,cur,pretty,depth+1,indentW);
       }
       if(pretty&&count>0) mpJsonNewline(out,depth,indentW);
       mpBufAppend1(out,']');
-      return;
+      return cur;
     }
   }
 
@@ -2791,19 +2888,16 @@ static void mpToJsonAt(
       mpBufAppend1(out,'{');
       for(j=0; j<count; j++){
         if( cur >= n ) break;
-        u32 valOff=mpSkipOne(a,n,cur);
-        u32 pairEnd=valOff?mpSkipOne(a,n,valOff):0;
         if(j>0) mpBufAppend1(out,',');
         if(pretty) mpJsonNewline(out,depth+1,indentW);
-        mpToJsonAt(out,a,n,cur,pretty,depth+1,indentW);
+        cur = mpToJsonAt(out,a,n,cur,pretty,depth+1,indentW);
         mpBufAppend1(out,':');
         if(pretty) mpBufAppend1(out,' ');
-        mpToJsonAt(out,a,n,valOff?valOff:n,pretty,depth+1,indentW);
-        cur=pairEnd?pairEnd:n;
+        cur = mpToJsonAt(out,a,n,cur,pretty,depth+1,indentW);
       }
       if(pretty&&count>0) mpJsonNewline(out,depth,indentW);
       mpBufAppend1(out,'}');
-      return;
+      return cur;
     }
   }
 
@@ -2815,10 +2909,12 @@ static void mpToJsonAt(
       mpBufAppend1(out, '"');
       mpBufAppend(out, (const u8*)buf, (u32)strlen(buf));
       mpBufAppend1(out, '"');
-      return;
+      u32 next = mpSkipOne(a, n, i);
+      return next ? next : n;
     }
   }
   mpBufAppend(out,(const u8*)"null",4);
+  { u32 next = mpSkipOne(a, n, i); return next ? next : n; }
 }
 
 /* ---- JSON parser → msgpack encoder ---- */
@@ -3040,10 +3136,9 @@ static void msgpackToJsonFunc(
   if(sqlite3_value_type(argv[0])!=SQLITE_BLOB){ sqlite3_result_null(ctx); return; }
   a=(const u8*)sqlite3_value_blob(argv[0]); n=(u32)sqlite3_value_bytes(argv[0]);
   MpBuf out; mpBufInit(&out,ctx);
+  if( n > MPBUF_INITSIZE && n < MP_MAX_OUTPUT - 16 ) mpBufGrow(&out, n + 16);
   mpToJsonAt(&out,a,n,0, 0,0,0);
-  mpBufAppend1(&out,0); /* NUL terminator */
-  u32 nRes; u8 *res=mpBufFinish(&out,&nRes);
-  if(res) sqlite3_result_text(ctx,(char*)res,(int)nRes-1,sqlite3_free);
+  mpReturnTextBuf(ctx, &out);
 }
 
 static void msgpackPrettyFunc(
@@ -3058,9 +3153,7 @@ static void msgpackPrettyFunc(
   a=(const u8*)sqlite3_value_blob(argv[0]); n=(u32)sqlite3_value_bytes(argv[0]);
   MpBuf out; mpBufInit(&out,ctx);
   mpToJsonAt(&out,a,n,0, 1,0,indentW);
-  mpBufAppend1(&out,0);
-  u32 nRes; u8 *res=mpBufFinish(&out,&nRes);
-  if(res) sqlite3_result_text(ctx,(char*)res,(int)nRes-1,sqlite3_free);
+  mpReturnTextBuf(ctx, &out);
 }
 
 static void msgpackFromJsonFunc(
@@ -3074,9 +3167,9 @@ static void msgpackFromJsonFunc(
   if(!z){ sqlite3_result_null(ctx); return; }
   MpJsonParser p; p.z=z; p.n=n; p.i=0;
   MpBuf out; mpBufInit(&out,ctx);
+  if( n > MPBUF_INITSIZE && (u32)n < MP_MAX_OUTPUT ) mpBufGrow(&out, (u32)n);
   if(mpJpParseValue(&p,&out)==SQLITE_OK){
-    u32 nRes; u8 *res=mpBufFinish(&out,&nRes);
-    if(res) sqlite3_result_blob(ctx,res,(int)nRes,sqlite3_free);
+    mpReturnBuf(ctx, &out);
   } else {
     mpBufReset(&out);
     sqlite3_result_error(ctx,"msgpack_from_json: invalid JSON input",-1);
@@ -3148,8 +3241,7 @@ static void msgpackGroupArrayFinalize(sqlite3_context *ctx, int isFinal){
   MpBuf out; mpBufInit(&out,ctx);
   mpEncodeArrayHeader(&out, st->nCount);
   mpBufAppend(&out, st->aBuf + st->nStart, st->nBuf - st->nStart);
-  u32 nRes; u8 *res=mpBufFinish(&out,&nRes);
-  if(res) sqlite3_result_blob(ctx,res,(int)nRes,sqlite3_free);
+  mpReturnBuf(ctx, &out);
   if(isFinal) mpAggFreeState(st);
 }
 
@@ -3199,8 +3291,7 @@ static void msgpackGroupObjectFinalize(sqlite3_context *ctx, int isFinal){
   MpBuf out; mpBufInit(&out,ctx);
   mpEncodeMapHeader(&out, st->nCount);
   mpBufAppend(&out, st->aBuf + st->nStart, st->nBuf - st->nStart);
-  u32 nRes; u8 *res=mpBufFinish(&out,&nRes);
-  if(res) sqlite3_result_blob(ctx,res,(int)nRes,sqlite3_free);
+  mpReturnBuf(ctx, &out);
   if(isFinal) mpAggFreeState(st);
 }
 
@@ -3277,8 +3368,16 @@ typedef struct MpEachVtab {
 typedef struct MpEachCursor {
   sqlite3_vtab_cursor base;
   int bRecursive;
-  u8  *aBlob; u32 nBlob;
+  u8  *aBlob; u32 nBlob, nBlobAlloc;
+  u8   aBlobInline[256];
+  /* Materialized rows (used for recursive msgpack_tree) */
   MpEachRow *aRows; int nRows, nAlloc, iCur;
+  /* Zero-alloc streaming state (used for flat msgpack_each) */
+  u8   bStreaming, sIsArr, sIsMap, sEof;
+  u32  sCont, sCount, sIdx, sCurOff, sValOff, sValEnd;
+  const u8 *sKey; u32 sKeyLen;
+  char *zBase; u32 nBase, nBaseAlloc;
+  char  zBaseInline[64];
 } MpEachCursor;
 
 static void mpVtabFreeRows(MpEachCursor *p){
@@ -3288,6 +3387,100 @@ static void mpVtabFreeRows(MpEachCursor *p){
     sqlite3_free(p->aRows[i].zParentPath);
   }
   sqlite3_free(p->aRows); p->aRows=0; p->nRows=0; p->nAlloc=0;
+}
+
+static void mpEachAdvance(MpEachCursor *p){
+  const u8 *a = p->aBlob;
+  u32 n = p->nBlob;
+  if( p->sIdx >= p->sCount || p->sCurOff >= n ){
+    p->sEof = 1;
+    return;
+  }
+  if( p->sIsArr ){
+    u32 cEnd = mpSkipOne(a, n, p->sCurOff);
+    if( !cEnd ){ p->sEof = 1; return; }
+    p->sValOff = p->sCurOff;
+    p->sValEnd = cEnd;
+    p->sCurOff = cEnd;
+    p->sKey    = 0;
+    p->sKeyLen = 0;
+  } else {
+    u32 cur = p->sCurOff;
+    u8 kb = a[cur];
+    const u8 *zKey = 0;
+    u32 nKey = 0, vOff, pEnd;
+    if( kb>=0xa0 && kb<=0xbf ){
+      nKey = kb & 0x1f;
+      if( cur + 1 + nKey <= n ) zKey = a + cur + 1;
+      vOff = (cur + 1 + nKey <= n) ? cur + 1 + nKey : 0;
+    } else if( kb==MP_STR8 && cur+2<=n ){
+      nKey = a[cur+1];
+      if( cur + 2 + nKey <= n ) zKey = a + cur + 2;
+      vOff = (cur + 2 + nKey <= n) ? cur + 2 + nKey : 0;
+    } else if( kb==MP_STR16 && cur+3<=n ){
+      nKey = mpRead16(a+cur+1);
+      if( nKey <= n - (cur + 3) ) zKey = a + cur + 3;
+      vOff = (nKey <= n - (cur + 3)) ? cur + 3 + nKey : 0;
+    } else if( kb==MP_STR32 && cur+5<=n ){
+      nKey = mpRead32(a+cur+1);
+      if( nKey <= n - (cur + 5) ) zKey = a + cur + 5;
+      vOff = (nKey <= n - (cur + 5)) ? cur + 5 + nKey : 0;
+    } else {
+      vOff = mpSkipOne(a, n, cur);
+    }
+    if( !vOff ){ p->sEof = 1; return; }
+    pEnd = mpSkipOne(a, n, vOff);
+    if( !pEnd ){ p->sEof = 1; return; }
+    p->sValOff = vOff;
+    p->sValEnd = pEnd;
+    p->sCurOff = pEnd;
+    p->sKey    = zKey;
+    p->sKeyLen = nKey;
+  }
+}
+
+static int mpVtabEachInitStream(MpEachCursor *p, u32 iCont, const char *zBase){
+  const u8 *a = p->aBlob;
+  u32 n = p->nBlob;
+  u32 baseLen = (u32)strlen(zBase);
+  p->bStreaming = 1;
+  p->sIsArr = 0; p->sIsMap = 0; p->sEof = 1;
+  p->sCont = iCont; p->sCount = 0; p->sIdx = 0;
+  p->sCurOff = 0; p->sValOff = 0; p->sValEnd = 0;
+  p->sKey = 0; p->sKeyLen = 0;
+
+  if( baseLen + 1 <= sizeof(p->zBaseInline) ){
+    memcpy(p->zBaseInline, zBase, baseLen + 1);
+    p->zBase = p->zBaseInline;
+    p->nBase = baseLen;
+  } else {
+    if( baseLen + 1 > p->nBaseAlloc ){
+      char *nb = sqlite3_realloc(p->zBase == p->zBaseInline ? 0 : p->zBase, baseLen + 1);
+      if( !nb ) return SQLITE_NOMEM;
+      p->zBase = nb;
+      p->nBaseAlloc = baseLen + 1;
+    }
+    memcpy(p->zBase, zBase, baseLen + 1);
+    p->nBase = baseLen;
+  }
+
+  if( iCont >= n ) return SQLITE_OK;
+  {
+    u8 b = a[iCont];
+    u32 count = 0, dataOff = 0;
+    if( b>=0x90 && b<=0x9f )           { p->sIsArr=1; count=b&0x0f;            dataOff=iCont+1; }
+    else if( b==MP_ARRAY16&&iCont+3<=n){ p->sIsArr=1; count=mpRead16(a+iCont+1); dataOff=iCont+3; }
+    else if( b==MP_ARRAY32&&iCont+5<=n){ p->sIsArr=1; count=mpRead32(a+iCont+1); dataOff=iCont+5; }
+    else if( b>=0x80 && b<=0x8f )      { p->sIsMap=1; count=b&0x0f;            dataOff=iCont+1; }
+    else if( b==MP_MAP16&&iCont+3<=n ) { p->sIsMap=1; count=mpRead16(a+iCont+1); dataOff=iCont+3; }
+    else if( b==MP_MAP32&&iCont+5<=n ) { p->sIsMap=1; count=mpRead32(a+iCont+1); dataOff=iCont+5; }
+    if( !p->sIsArr && !p->sIsMap ) return SQLITE_OK;
+    p->sCount  = count;
+    p->sCurOff = dataOff;
+    p->sEof    = 0;
+    mpEachAdvance(p);
+  }
+  return SQLITE_OK;
 }
 
 static int mpVtabAddRow(
@@ -3318,46 +3511,6 @@ static int mpVtabAddRow(
 
 /* Forward declaration */
 static int mpVtabTreeWalk(MpEachCursor*,u32,u32,const char*,const char*,int,int,i64,const u8*,u32);
-
-/* Iterate direct children of container at iCont (msgpack_each) */
-static int mpVtabEachIter(MpEachCursor *p, u32 iCont, const char *zBase){
-  const u8 *a=p->aBlob; u32 n=p->nBlob, j;
-  int isArr=0,isMap=0; u32 count=0,dataOff=0;
-  u8 b;
-  if(iCont>=n) return SQLITE_OK;
-  b=a[iCont];
-  if(b>=0x90&&b<=0x9f)          {isArr=1;count=b&0x0f;         dataOff=iCont+1;}
-  else if(b==MP_ARRAY16&&iCont+3<=n){isArr=1;count=mpRead16(a+iCont+1);dataOff=iCont+3;}
-  else if(b==MP_ARRAY32&&iCont+5<=n){isArr=1;count=mpRead32(a+iCont+1);dataOff=iCont+5;}
-  else if(b>=0x80&&b<=0x8f)     {isMap=1;count=b&0x0f;         dataOff=iCont+1;}
-  else if(b==MP_MAP16&&iCont+3<=n)  {isMap=1;count=mpRead16(a+iCont+1);dataOff=iCont+3;}
-  else if(b==MP_MAP32&&iCont+5<=n)  {isMap=1;count=mpRead32(a+iCont+1);dataOff=iCont+5;}
-  if(!isArr&&!isMap) return SQLITE_OK;
-  u32 cur=dataOff;
-  for(j=0;j<count;j++){
-    if(cur>=n) break;
-    if(isArr){
-      u32 cEnd=mpSkipOne(a,n,cur); if(!cEnd) break;
-      char *zF=sqlite3_mprintf("%s[%u]",zBase,j); if(!zF) return SQLITE_NOMEM;
-      int rc=mpVtabAddRow(p,cur,cEnd,iCont,1,(i64)j,0,0,zF,zBase);
-      sqlite3_free(zF); if(rc) return rc; cur=cEnd;
-    } else {
-      u8 kb=a[cur]; const u8 *zKey=0; u32 nKey=0;
-      if(kb>=0xa0&&kb<=0xbf)         {nKey=kb&0x1f;           zKey=a+cur+1;}
-      else if(kb==MP_STR8 &&cur+2<=n){nKey=a[cur+1];           zKey=a+cur+2;}
-      else if(kb==MP_STR16&&cur+3<=n){nKey=mpRead16(a+cur+1);  zKey=a+cur+3;}
-      else if(kb==MP_STR32&&cur+5<=n){nKey=mpRead32(a+cur+1);  zKey=a+cur+5;}
-      u32 vOff=mpSkipOne(a,n,cur); if(!vOff) break;
-      u32 pEnd=mpSkipOne(a,n,vOff); if(!pEnd) break;
-      char *zF=zKey?sqlite3_mprintf("%s.%.*s",zBase,(int)nKey,(const char*)zKey)
-                   :sqlite3_mprintf("%s.?",zBase);
-      if(!zF) return SQLITE_NOMEM;
-      int rc=mpVtabAddRow(p,vOff,pEnd,iCont,2,0,zKey,nKey,zF,zBase);
-      sqlite3_free(zF); if(rc) return rc; cur=pEnd;
-    }
-  }
-  return SQLITE_OK;
-}
 
 /* DFS pre-order walk for msgpack_tree */
 static int mpVtabTreeWalk(
@@ -3445,12 +3598,21 @@ static int mpVtabOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
   if(!pCur) return SQLITE_NOMEM;
   memset(pCur,0,sizeof(*pCur));
   pCur->bRecursive=((MpEachVtab*)pVtab)->bRecursive;
+  pCur->aBlob = pCur->aBlobInline;
+  pCur->zBase = pCur->zBaseInline;
+  pCur->zBaseInline[0] = '$';
+  pCur->zBaseInline[1] = '\0';
+  pCur->nBase = 1;
   *ppCursor=(sqlite3_vtab_cursor*)pCur; return SQLITE_OK;
 }
 
 static int mpVtabClose(sqlite3_vtab_cursor *pCursor){
   MpEachCursor *p=(MpEachCursor*)pCursor;
-  mpVtabFreeRows(p); sqlite3_free(p->aBlob); sqlite3_free(p); return SQLITE_OK;
+  mpVtabFreeRows(p);
+  if( p->aBlob && p->aBlob != p->aBlobInline ) sqlite3_free(p->aBlob);
+  if( p->zBase && p->zBase != p->zBaseInline ) sqlite3_free(p->zBase);
+  sqlite3_free(p);
+  return SQLITE_OK;
 }
 
 static int mpVtabFilter(
@@ -3459,13 +3621,29 @@ static int mpVtabFilter(
 ){
   MpEachCursor *pCur=(MpEachCursor*)pCursor;
   (void)idxNum;(void)idxStr;
-  mpVtabFreeRows(pCur); sqlite3_free(pCur->aBlob);
-  pCur->aBlob=0; pCur->nBlob=0; pCur->iCur=0;
+  if( pCur->nRows > 0 ) mpVtabFreeRows(pCur);
+  pCur->nBlob=0; pCur->iCur=0;
+  pCur->bStreaming=0; pCur->sEof=1;
   if(argc<1||sqlite3_value_type(argv[0])!=SQLITE_BLOB) return SQLITE_OK;
   const u8 *aD=(const u8*)sqlite3_value_blob(argv[0]);
   u32 nD=(u32)sqlite3_value_bytes(argv[0]);
-  pCur->aBlob=sqlite3_malloc(nD>0?nD:1); if(!pCur->aBlob) return SQLITE_NOMEM;
-  if(nD) memcpy(pCur->aBlob,aD,nD); pCur->nBlob=nD;
+  if( nD <= sizeof(pCur->aBlobInline) ){
+    if( pCur->aBlob != pCur->aBlobInline ){
+      sqlite3_free(pCur->aBlob);
+      pCur->aBlob = pCur->aBlobInline;
+      pCur->nBlobAlloc = 0;
+    }
+    if( nD ) memcpy(pCur->aBlobInline, aD, nD);
+  } else {
+    if( nD > pCur->nBlobAlloc ){
+      u8 *nb = sqlite3_realloc(pCur->aBlob == pCur->aBlobInline ? 0 : pCur->aBlob, nD);
+      if( !nb ) return SQLITE_NOMEM;
+      pCur->aBlob = nb;
+      pCur->nBlobAlloc = nD;
+    }
+    memcpy(pCur->aBlob, aD, nD);
+  }
+  pCur->nBlob=nD;
 
   u32 iRoot=0; const char *zBase="$";
   if(argc>=2&&sqlite3_value_type(argv[1])!=SQLITE_NULL){
@@ -3477,24 +3655,98 @@ static int mpVtabFilter(
   }
   return pCur->bRecursive
     ? mpVtabTreeWalk(pCur,iRoot,0xffffffff,zBase,zBase,0,0,0,0,0)
-    : mpVtabEachIter(pCur,iRoot,zBase);
+    : mpVtabEachInitStream(pCur,iRoot,zBase);
 }
 
 static int mpVtabNext(sqlite3_vtab_cursor *pCursor){
-  ((MpEachCursor*)pCursor)->iCur++; return SQLITE_OK;
+  MpEachCursor *p=(MpEachCursor*)pCursor;
+  if( p->bStreaming ){
+    p->sIdx++;
+    mpEachAdvance(p);
+  } else {
+    p->iCur++;
+  }
+  return SQLITE_OK;
 }
 static int mpVtabEof(sqlite3_vtab_cursor *pCursor){
-  MpEachCursor *p=(MpEachCursor*)pCursor; return p->iCur>=p->nRows;
+  MpEachCursor *p=(MpEachCursor*)pCursor;
+  return p->bStreaming ? (int)p->sEof : (p->iCur>=p->nRows);
 }
 static int mpVtabRowid(sqlite3_vtab_cursor *pCursor, sqlite3_int64 *pRowid){
-  *pRowid=(sqlite3_int64)((MpEachCursor*)pCursor)->iCur; return SQLITE_OK;
+  MpEachCursor *p=(MpEachCursor*)pCursor;
+  *pRowid = p->bStreaming ? (sqlite3_int64)p->sIdx : (sqlite3_int64)p->iCur;
+  return SQLITE_OK;
 }
 
 static int mpVtabColumn(sqlite3_vtab_cursor *pCursor, sqlite3_context *ctx, int iCol){
   MpEachCursor *p=(MpEachCursor*)pCursor;
+  const u8 *a=p->aBlob; u32 n=p->nBlob;
+  if( p->bStreaming ){
+    if( p->sEof ){ sqlite3_result_null(ctx); return SQLITE_OK; }
+    switch(iCol){
+      case MPVTAB_KEY:
+        if( p->sIsArr )     sqlite3_result_int64(ctx, (i64)p->sIdx);
+        else if( p->sKey )  sqlite3_result_text(ctx, (const char*)p->sKey, (int)p->sKeyLen, SQLITE_TRANSIENT);
+        else                sqlite3_result_null(ctx);
+        break;
+      case MPVTAB_VALUE:  mpReturnElement(ctx, a, n, p->sValOff, p->sValEnd); break;
+      case MPVTAB_TYPE:   sqlite3_result_text(ctx, mpGetTypeStr(a, n, p->sValOff), -1, SQLITE_STATIC); break;
+      case MPVTAB_ATOM: {
+        u8 b = (p->sValOff < n) ? a[p->sValOff] : 0;
+        int isCont = (b>=0x90&&b<=0x9f) || b==MP_ARRAY16 || b==MP_ARRAY32
+                  || (b>=0x80&&b<=0x8f) || b==MP_MAP16   || b==MP_MAP32;
+        if( isCont ) sqlite3_result_null(ctx);
+        else mpReturnElement(ctx, a, n, p->sValOff, p->sValEnd);
+        break;
+      }
+      case MPVTAB_ID:     sqlite3_result_int64(ctx, (i64)p->sValOff); break;
+      case MPVTAB_PARENT: sqlite3_result_int64(ctx, (i64)p->sCont);   break;
+      case MPVTAB_FULLKEY: {
+        char tmp[128];
+        if( p->sIsArr ){
+          sqlite3_snprintf(sizeof(tmp), tmp, "%.*s[%u]", (int)p->nBase, p->zBase, p->sIdx);
+          if( p->nBase + 16 < sizeof(tmp) ){
+            sqlite3_result_text(ctx, tmp, -1, SQLITE_TRANSIENT);
+          } else {
+            char *zF = sqlite3_mprintf("%s[%u]", p->zBase, p->sIdx);
+            if( zF ) sqlite3_result_text(ctx, zF, -1, sqlite3_free);
+            else sqlite3_result_error_nomem(ctx);
+          }
+        } else if( p->sKey ){
+          u32 need = p->nBase + 1 + p->sKeyLen;
+          if( need < sizeof(tmp) ){
+            memcpy(tmp, p->zBase, p->nBase);
+            tmp[p->nBase] = '.';
+            memcpy(tmp + p->nBase + 1, p->sKey, p->sKeyLen);
+            sqlite3_result_text(ctx, tmp, (int)need, SQLITE_TRANSIENT);
+          } else {
+            char *zF = sqlite3_mprintf("%s.%.*s", p->zBase, (int)p->sKeyLen, (const char*)p->sKey);
+            if( zF ) sqlite3_result_text(ctx, zF, -1, sqlite3_free);
+            else sqlite3_result_error_nomem(ctx);
+          }
+        } else {
+          u32 need = p->nBase + 2;
+          if( need < sizeof(tmp) ){
+            memcpy(tmp, p->zBase, p->nBase);
+            tmp[p->nBase] = '.'; tmp[p->nBase+1] = '?';
+            sqlite3_result_text(ctx, tmp, (int)need, SQLITE_TRANSIENT);
+          } else {
+            char *zF = sqlite3_mprintf("%s.?", p->zBase);
+            if( zF ) sqlite3_result_text(ctx, zF, -1, sqlite3_free);
+            else sqlite3_result_error_nomem(ctx);
+          }
+        }
+        break;
+      }
+      case MPVTAB_PATH:   sqlite3_result_text(ctx, p->zBase, (int)p->nBase, SQLITE_TRANSIENT); break;
+      default: sqlite3_result_null(ctx);
+    }
+    return SQLITE_OK;
+  }
+
   if(p->iCur>=p->nRows){sqlite3_result_null(ctx);return SQLITE_OK;}
   MpEachRow *r=&p->aRows[p->iCur];
-  const u8 *a=p->aBlob; u32 n=p->nBlob; const char *t;
+  const char *t;
   switch(iCol){
     case MPVTAB_KEY:
       if(r->keyType==0)      sqlite3_result_null(ctx);
@@ -4139,13 +4391,6 @@ static int mpFormatTimestamp(char *buf, i64 sec, u32 nsec){
 **   float32, fixed-width ints, bool, nil, bin, ext, and timestamp.
 ** ============================================================
 */
-
-/* Helper: emit a finished MpBuf as a BLOB result */
-static void mpReturnBuf(sqlite3_context *ctx, MpBuf *p){
-  u32 n;
-  u8 *result = mpBufFinish(p, &n);
-  if( result ) sqlite3_result_blob(ctx, result, (int)n, sqlite3_free);
-}
 
 /* ── msgpack_timestamp(value) ─────────────────────────────────────────
 **

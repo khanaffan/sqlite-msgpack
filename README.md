@@ -1343,30 +1343,26 @@ SQLite itself is in the [public domain](https://www.sqlite.org/copyright.html).
 
 | Operation                          | msgpack ns/op | json ns/op | jsonb ns/op |  json/mp |  jsonb/mp |
 |----------------------------------- |---------------|------------|-------------|----------|-----------|
-| map build (4 fields)               |         134.6 |      192.6 |       243.9 |    1.43x |     1.81x |
-| array build (8 integers)           |         101.0 |      158.1 |       194.7 |    1.57x |     1.93x |
-| nested build (map + array)         |         233.9 |      160.3 |       314.2 |    0.69x |     1.34x |
-| extract text field ($.name)        |         122.4 |      222.6 |       128.9 |    1.82x |     1.05x |
-| extract numeric field ($.score)    |         114.7 |      227.3 |       130.3 |    1.98x |     1.14x |
-| multi-extract (4 fields)           |         195.6 |      288.3 |       220.9 |    1.47x |     1.13x |
-| type check ($.name)                |         113.1 |      220.8 |       121.5 |    1.95x |     1.07x |
-| set field ($.extra = 42)           |         195.0 |      333.3 |       168.1 |    1.71x |     0.86x |
-| batch set (4 fields)               |         230.2 |      527.9 |       335.3 |    2.29x |     1.46x |
-| remove field ($.active)            |         186.1 |      272.8 |       137.7 |    1.47x |     0.74x |
-| merge patch (3 ops)                |         233.1 |      439.5 |       204.8 |    1.89x |     0.88x |
-| group_array (1 000 rows)           |       19905.0 |    21895.0 |     27430.0 |    1.10x |     1.38x |
-| group_object (1 000 rows)          |       32480.0 |    33865.0 |     45300.0 |    1.04x |     1.39x |
-| each — iterate 4-field map       |         813.2 |      263.6 |       206.4 |    0.32x |     0.25x |
-| valid check                        |         108.2 |      201.8 |       101.1 |    1.86x |     0.93x |
-| from_json (JSON → binary)        |         244.0 |        n/a |       215.4 |      n/a |     0.88x |
-| to_json (binary → JSON)          |         275.6 |        n/a |       164.9 |      n/a |     0.60x |
-| from_json ~4 KB str (no escapes)   |         525.5 |        n/a |      1141.2 |      n/a |     2.17x |
-| to_json ~4 KB str (no escapes)     |         485.1 |        n/a |       345.0 |      n/a |     0.71x |
-| to_json ~4 KB str (all escapes)    |        7737.5 |        n/a |       470.9 |      n/a |     0.06x |
-
-
-
-![sqlite-msgpack vs JSON vs JSONB performance](docs/bench.png)
+| map build (4 fields)               |         111.7 |      196.0 |       251.9 |    1.75x |     2.25x |
+| array build (8 integers)           |          84.0 |      154.6 |       197.4 |    1.84x |     2.35x |
+| nested build (map + array)         |         176.4 |      167.6 |       311.8 |    0.95x |     1.77x |
+| extract text field ($.name)        |         120.8 |      230.5 |       131.2 |    1.91x |     1.09x |
+| extract numeric field ($.score)    |         116.3 |      228.3 |       131.5 |    1.96x |     1.13x |
+| multi-extract (4 fields)           |         172.8 |      291.3 |       221.7 |    1.69x |     1.28x |
+| type check ($.name)                |         111.9 |      214.9 |       120.3 |    1.92x |     1.08x |
+| set field ($.extra = 42)           |         174.2 |      331.4 |       178.5 |    1.90x |     1.03x |
+| batch set (4 fields)               |         212.6 |      533.2 |       344.6 |    2.51x |     1.62x |
+| remove field ($.active)            |         158.5 |      281.1 |       139.9 |    1.77x |     0.88x |
+| merge patch (3 ops)                |         210.9 |      455.6 |       203.0 |    2.16x |     0.96x |
+| group_array (1 000 rows)           |       20320.0 |    22145.0 |     27890.0 |    1.09x |     1.37x |
+| group_object (1 000 rows)          |       34195.0 |    34460.0 |     46590.0 |    1.01x |     1.36x |
+| each — iterate 4-field map       |         246.8 |      272.9 |       211.3 |    1.11x |     0.86x |
+| valid check                        |         113.1 |      204.9 |       103.3 |    1.81x |     0.91x |
+| from_json (JSON → binary)        |         231.5 |        n/a |       222.9 |      n/a |     0.96x |
+| to_json (binary → JSON)          |         249.4 |        n/a |       162.8 |      n/a |     0.65x |
+| from_json ~4 KB str (no escapes)   |         520.3 |        n/a |      1149.5 |      n/a |     2.21x |
+| to_json ~4 KB str (no escapes)     |         474.1 |        n/a |       345.7 |      n/a |     0.73x |
+| to_json ~4 KB str (all escapes)    |        2969.0 |        n/a |       461.1 |      n/a |     0.16x |
 
 <!-- BENCH_END -->
 

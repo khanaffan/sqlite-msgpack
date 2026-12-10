@@ -77,26 +77,26 @@
             </tr>
           </thead>
           <tbody>
-            <tr><td>map build (4 fields)</td><td>134.6</td><td>192.6</td><td>243.9</td><td>1.43x</td><td>1.81x</td></tr>
-            <tr><td>array build (8 integers)</td><td>101.0</td><td>158.1</td><td>194.7</td><td>1.57x</td><td>1.93x</td></tr>
-            <tr><td>nested build (map + array)</td><td>233.9</td><td>160.3</td><td>314.2</td><td>0.69x</td><td>1.34x</td></tr>
-            <tr><td>extract text field ($.name)</td><td>122.4</td><td>222.6</td><td>128.9</td><td>1.82x</td><td>1.05x</td></tr>
-            <tr><td>extract numeric field ($.score)</td><td>114.7</td><td>227.3</td><td>130.3</td><td>1.98x</td><td>1.14x</td></tr>
-            <tr><td>multi-extract (4 fields)</td><td>195.6</td><td>288.3</td><td>220.9</td><td>1.47x</td><td>1.13x</td></tr>
-            <tr><td>type check ($.name)</td><td>113.1</td><td>220.8</td><td>121.5</td><td>1.95x</td><td>1.07x</td></tr>
-            <tr><td>set field ($.extra = 42)</td><td>195.0</td><td>333.3</td><td>168.1</td><td>1.71x</td><td>0.86x</td></tr>
-            <tr><td>batch set (4 fields)</td><td>230.2</td><td>527.9</td><td>335.3</td><td>2.29x</td><td>1.46x</td></tr>
-            <tr><td>remove field ($.active)</td><td>186.1</td><td>272.8</td><td>137.7</td><td>1.47x</td><td>0.74x</td></tr>
-            <tr><td>merge patch (3 ops)</td><td>233.1</td><td>439.5</td><td>204.8</td><td>1.89x</td><td>0.88x</td></tr>
-            <tr><td>group_array (1 000 rows)</td><td>19905.0</td><td>21895.0</td><td>27430.0</td><td>1.10x</td><td>1.38x</td></tr>
-            <tr><td>group_object (1 000 rows)</td><td>32480.0</td><td>33865.0</td><td>45300.0</td><td>1.04x</td><td>1.39x</td></tr>
-            <tr><td>each — iterate 4-field map</td><td>813.2</td><td>263.6</td><td>206.4</td><td>0.32x</td><td>0.25x</td></tr>
-            <tr><td>valid check</td><td>108.2</td><td>201.8</td><td>101.1</td><td>1.86x</td><td>0.93x</td></tr>
-            <tr><td>from_json (JSON → binary)</td><td>244.0</td><td>n/a</td><td>215.4</td><td>n/a</td><td>0.88x</td></tr>
-            <tr><td>to_json (binary → JSON)</td><td>275.6</td><td>n/a</td><td>164.9</td><td>n/a</td><td>0.60x</td></tr>
-            <tr><td>from_json ~4 KB str (no escapes)</td><td>525.5</td><td>n/a</td><td>1141.2</td><td>n/a</td><td>2.17x</td></tr>
-            <tr><td>to_json ~4 KB str (no escapes)</td><td>485.1</td><td>n/a</td><td>345.0</td><td>n/a</td><td>0.71x</td></tr>
-            <tr><td>to_json ~4 KB str (all escapes)</td><td>7737.5</td><td>n/a</td><td>470.9</td><td>n/a</td><td>0.06x</td></tr>
+            <tr><td>map build (4 fields)</td><td>111.7</td><td>196.0</td><td>251.9</td><td>1.75x</td><td>2.25x</td></tr>
+            <tr><td>array build (8 integers)</td><td>84.0</td><td>154.6</td><td>197.4</td><td>1.84x</td><td>2.35x</td></tr>
+            <tr><td>nested build (map + array)</td><td>176.4</td><td>167.6</td><td>311.8</td><td>0.95x</td><td>1.77x</td></tr>
+            <tr><td>extract text field ($.name)</td><td>120.8</td><td>230.5</td><td>131.2</td><td>1.91x</td><td>1.09x</td></tr>
+            <tr><td>extract numeric field ($.score)</td><td>116.3</td><td>228.3</td><td>131.5</td><td>1.96x</td><td>1.13x</td></tr>
+            <tr><td>multi-extract (4 fields)</td><td>172.8</td><td>291.3</td><td>221.7</td><td>1.69x</td><td>1.28x</td></tr>
+            <tr><td>type check ($.name)</td><td>111.9</td><td>214.9</td><td>120.3</td><td>1.92x</td><td>1.08x</td></tr>
+            <tr><td>set field ($.extra = 42)</td><td>174.2</td><td>331.4</td><td>178.5</td><td>1.90x</td><td>1.03x</td></tr>
+            <tr><td>batch set (4 fields)</td><td>212.6</td><td>533.2</td><td>344.6</td><td>2.51x</td><td>1.62x</td></tr>
+            <tr><td>remove field ($.active)</td><td>158.5</td><td>281.1</td><td>139.9</td><td>1.77x</td><td>0.88x</td></tr>
+            <tr><td>merge patch (3 ops)</td><td>210.9</td><td>455.6</td><td>203.0</td><td>2.16x</td><td>0.96x</td></tr>
+            <tr><td>group_array (1 000 rows)</td><td>20320.0</td><td>22145.0</td><td>27890.0</td><td>1.09x</td><td>1.37x</td></tr>
+            <tr><td>group_object (1 000 rows)</td><td>34195.0</td><td>34460.0</td><td>46590.0</td><td>1.01x</td><td>1.36x</td></tr>
+            <tr><td>each — iterate 4-field map</td><td>246.8</td><td>272.9</td><td>211.3</td><td>1.11x</td><td>0.86x</td></tr>
+            <tr><td>valid check</td><td>113.1</td><td>204.9</td><td>103.3</td><td>1.81x</td><td>0.91x</td></tr>
+            <tr><td>from_json (JSON → binary)</td><td>231.5</td><td>n/a</td><td>222.9</td><td>n/a</td><td>0.96x</td></tr>
+            <tr><td>to_json (binary → JSON)</td><td>249.4</td><td>n/a</td><td>162.8</td><td>n/a</td><td>0.65x</td></tr>
+            <tr><td>from_json ~4 KB str (no escapes)</td><td>520.3</td><td>n/a</td><td>1149.5</td><td>n/a</td><td>2.21x</td></tr>
+            <tr><td>to_json ~4 KB str (no escapes)</td><td>474.1</td><td>n/a</td><td>345.7</td><td>n/a</td><td>0.73x</td></tr>
+            <tr><td>to_json ~4 KB str (all escapes)</td><td>2969.0</td><td>n/a</td><td>461.1</td><td>n/a</td><td>0.16x</td></tr>
           </tbody>
         </table>
       </div>
